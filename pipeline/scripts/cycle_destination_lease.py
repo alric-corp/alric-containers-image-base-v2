@@ -13,10 +13,12 @@ What the lease guarantees, and its mechanism:
 What it does NOT guarantee:
   * An expired lease alone excludes nobody. Expiry only lets another holder take over. A holder
     that was paused or whose clock is skewed does not know it lost the lease and may still write.
-    Exclusion of the old holder exists only where the DESTINATION rejects a token lower than the
-    highest it has seen (``FencedDestination``). A destination with no such check (for example an
-    image push with no token check) is not protected by this lease: that case stays open and is
-    named in the contract document.
+    A destination can only REFUSE a token lower than the highest it has accepted BEFORE it writes
+    (``FencedDestination``, ``StaleToken``: nothing was written). A destination that can only notice
+    afterwards raises ``PersistedThenFenced``: the effect IS stored and the loss was DETECTED, not
+    prevented. Detection does not exclude the old holder and is not durable fencing or atomic
+    exclusion. A destination with no such check (for example an image push with no token check) is
+    not protected by this lease: that case stays open and is named in the contract document.
   * A local check "my lease is still valid" before a write is a hint, not a guarantee: the lease can
     be taken between the check and the write.
 Time is the store's (``server_time``), not the holder's.
@@ -49,6 +51,48 @@ class LeaseRecordInvalid(LeaseError):
 
 class StoreIndeterminate(LeaseError):
     """The store did not answer conclusively (a lost response). The effect is unknown."""
+
+
+class PersistedThenFenced(Exception):
+    """The write TOOK EFFECT at the destination and the destination then found that the token was no
+    longer the highest it had accepted. Not a refusal: the stale effect is stored. The caller must
+    preserve it and reconcile; it must not report success, report a refusal or write again."""
+
+    def __init__(self, destination, key, token, fence_token):
+        super().__init__(f'{destination}/{key}: token {token} persisted below the fence {fence_token}')
+        self.destination, self.key, self.token, self.fence_token = destination, key, token, fence_token
+
+
+class FenceNotRaised(Exception):
+    """The write TOOK EFFECT at the destination and the destination could not raise its fence (the
+    conditional update kept losing), but it saw NO token above this one. Neither a refusal nor a
+    confirmed loss of the lease: the effect is stored and the loss is unproven. The caller must preserve
+    the effect and reconcile; it must not report success, report a loss or write again."""
+
+    def __init__(self, destination, key, token):
+        super().__init__(f'{destination}/{key}: token {token} persisted, the fence could not be raised')
+        self.destination, self.key, self.token = destination, key, token
+
+
+class StaleEffectFound(Exception):
+    """Before any put of this call, the key held an effect below the destination's fence (stored by a
+    holder that had lost the lease). Nothing of this call was stored and the effect is untouched: the
+    caller must preserve it and reconcile, and must not write over it."""
+
+    def __init__(self, destination, key, token, stored_token):
+        super().__init__(f'{destination}/{key}: stored token {stored_token} is below the fence')
+        self.destination, self.key, self.token, self.stored_token = destination, key, token, stored_token
+
+
+class DestinationMoved(Exception):
+    """The caller decided on a record it had examined (``StoredEffect``) and, before the first put of this
+    call, the destination read a different one (other value or token, or a key that was absent and is
+    not, or the reverse). Nothing of this call was stored and the record found is untouched: the caller
+    must stop and decide again from the destination, not write over what it did not examine."""
+
+    def __init__(self, destination, key, token):
+        super().__init__(f'{destination}/{key}: the record is not the one the decision was made on')
+        self.destination, self.key, self.token = destination, key, token
 
 
 class AlreadyExists(Exception):
@@ -142,11 +186,55 @@ class LeaseStore:
         raise NotImplementedError
 
 
+@dataclass(frozen=True)
+class StoredEffect:
+    """What ONE read of a key and of the destination's fence found. ``value`` is None when the key holds
+    nothing. ``stale`` is decided from that same read: the stored token is below the fence."""
+    value: str | None
+    token: int | None
+    stale: bool
+
+
 class FencedDestination:
-    """Port. ``write`` must reject (StaleToken) a token lower than the highest accepted for the
-    destination, atomically with the write."""
+    """Port. ``write`` has two ways to report a token that is lower than the highest accepted for the
+    destination, and they are not interchangeable:
+
+    * ``StaleToken``: refused BEFORE any effect. Nothing of this call was stored.
+    * ``PersistedThenFenced``: the write took effect and the loss was detected afterwards. The effect
+      stays stored; the port does not undo it.
+
+    * ``FenceNotRaised``: the write took effect, the fence could not be raised and no higher token was
+      seen. The loss is NOT proven: preserve the effect and reconcile; it is not ``PersistedThenFenced``.
+    * ``StaleEffectFound``: refused BEFORE any put, because the key already held an effect below the
+      fence. Nothing of this call was stored and that effect stays as found.
+
+    This port promises DETECTION. It does not promise atomic exclusion between the token check and
+    the write, and it is not durable fencing; an implementation that cannot refuse before writing must
+    raise ``PersistedThenFenced``, never ``StaleToken``.
+
+    ``stale_effect`` tells whether the value now stored at ``key`` carries a token lower than the
+    highest accepted for the destination (a persisted effect of a holder that had already lost the
+    lease). It raises on a record it cannot read, and ``NotImplementedError`` when not supported.
+
+    ``inspect_effect`` returns a ``StoredEffect`` from one read: the value, its token and whether it is
+    stale. ``leased_write`` binds its decision to that value, so the observation it decides on and the
+    record it guards are the same one. Same errors as ``stale_effect``."""
 
     def write(self, destination, key, payload, token):
+        raise NotImplementedError
+
+    def inspect_effect(self, destination, key):
+        raise NotImplementedError
+
+    def write_bound(self, destination, key, payload, token, examined):
+        """``write`` for a caller that decided on ``examined`` (the ``StoredEffect`` it inspected). A port
+        that can bind the write to it raises ``StaleEffectFound`` for a stored effect below the fence and
+        ``DestinationMoved`` for any other record than ``examined``, on every attempt that has not yet
+        been decided again by a lost conditional put, before its first put. This default only calls
+        ``write``: a port that does not override it gives no such binding."""
+        return self.write(destination, key, payload, token)
+
+    def stale_effect(self, destination, key):
         raise NotImplementedError
 
 
@@ -236,6 +324,11 @@ def fenced_write(destination_port, lease, key, payload):
     return destination_port.write(lease.destination, key, payload, lease.token)
 
 
+def fenced_write_bound(destination_port, lease, key, payload, examined):
+    """``fenced_write`` for a caller whose decision rests on the record ``examined``."""
+    return destination_port.write_bound(lease.destination, key, payload, lease.token, examined)
+
+
 # --- in-memory doubles (tests and dry runs only) -----------------------------------------------------
 
 class InMemoryLeaseStore(LeaseStore):
@@ -283,6 +376,7 @@ class InMemoryFencedDestination(FencedDestination):
     def __init__(self):
         self._lock = threading.Lock()
         self._highest = {}
+        self._tokens = {}
         self.objects = {}
         self.writes = []
 
@@ -292,4 +386,12 @@ class InMemoryFencedDestination(FencedDestination):
                 raise StaleToken(f'token {token} < {self._highest[destination]}')
             self._highest[destination] = token
             self.objects[(destination, key)] = payload
+            self._tokens[(destination, key)] = token
             self.writes.append((destination, key, payload, token))
+
+    def inspect_effect(self, destination, key):
+        with self._lock:
+            return StoredEffect(self.objects.get((destination, key)), self._tokens.get((destination, key)), False)
+
+    def stale_effect(self, destination, key):
+        return False      # this double refuses before it writes, so it never stores a stale effect

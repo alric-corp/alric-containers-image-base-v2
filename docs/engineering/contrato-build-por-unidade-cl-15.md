@@ -63,7 +63,7 @@
 1. **Regra.** O conjunto de nomes de `pipeline/frameworks/*.yaml` é igual ao conjunto de `catalog_artifacts()`, e cada unidade tem o par runtime e `-dev`.
 2. **Mecanismo, em dois testes encadeados.** (a) `tests/unit/catalog/test_infra_parity.py` fixa `infra/catalog/artifacts.json == list(catalog_artifacts())`. (b) `tests/contracts/test_frameworks_catalog_parity.py` (#407, integrado) compara os nomes de `pipeline/frameworks/` com o catálogo nos dois sentidos e falha em definição ausente, extra, de nome ou extensão diferente, oculta ou em subdiretório. A cadeia (a)+(b) fecha por dois testes; o contrato não diz que um só cobre. O critério 2 da #23 está atendido nesse ponto.
 3. **Não duplicar.** Este contrato descreve esses testes e não os reescreve. `tests/contracts/test_pipeline_frameworks.py` compara as definições com lista literal própria, que não é o catálogo.
-4. **Não cobre:** o conteúdo das definições (pacotes, versões, flags) e o pin do `npm` nos `-dev` de Node (hoje há `npm` na lista de pacotes de `nodejs22-dev`, `nodejs24-dev` e `nodejs26-dev`, sem pin de versão). O texto da #23 pede registrar "pin ou validação": o contrato registra que **nenhum dos dois existe** e deixa a escolha ao Owner (§19, D-F).
+4. **Não cobre:** o conteúdo das definições (pacotes, versões, flags) e o pin do `npm` nos `-dev` de Node (hoje há `npm` na lista de pacotes de `nodejs22-dev`, `nodejs24-dev` e `nodejs26-dev`, sem pin de versão). O texto da #23 pede registrar "pin ou validação": o contrato registra que **nenhum dos dois existe** e deixa a escolha ao Owner (§19, D-F). A faixa da validação foi decidida pela OD-R143 §6.1 (`>=12.2.3 <13`, sobre a versão upstream) e a validação é o teste `tests/contracts/test_npm_faixa_d_f.py` (§19, D-F).
 
 ## 7. Composição das unidades (critério 4)
 
@@ -177,7 +177,7 @@ Regra de conflito: a CL-15 não redefine o que CL-12, CL-14 ou CL-10 definem. Em
 | # | Estado | Seção | Evidência | Residual |
 | --- | --- | --- | --- | --- |
 | 1 procedência e V1 | atendido no recorte | §3 | `pipeline/PROCEDENCIA.md`; `tests/contracts/test_procedencia_integridade.py` (#421); `tests/architecture/test_no_v1_runtime_dependency.py` (#422) | dependência transitiva e caminho por variável fora do alcance; segundo repositório da V1 sem lista por blob |
-| 2 paridade | atendido | §6 | `tests/contracts/test_frameworks_catalog_parity.py` (#407); `tests/unit/catalog/test_infra_parity.py` | conteúdo das definições e pin do npm (D-F) |
+| 2 paridade | atendido | §6 | `tests/contracts/test_frameworks_catalog_parity.py` (#407); `tests/unit/catalog/test_infra_parity.py` | conteúdo das definições; a validação do npm (D-F) é o teste `tests/contracts/test_npm_faixa_d_f.py`, com a `nodejs22-dev` em `SEM_BASELINE` |
 | 3 uma validação por run | parcial até o aceite de D-B | §5 | passo `selection`; T-2 | premissa do executor da V1 sem objeto (D-B) |
 | 4 estado da DEC-09 | parcial | §7 | ADR-0004; `catalog_artifacts()` | rótulos DEC-09, DEC-22 e DEC-30 (D-D) |
 | 5 revisão do Codex | pendente | este arquivo | nenhum REVIEW_RESULT ainda | depende do parecer no SHA exato |
@@ -270,6 +270,7 @@ Nenhuma está decidida por este contrato. Cada opção diz o que exige. A recome
 - F2: registrar "pin": fixar a versão do `npm` nas definições, o que muda `pipeline/frameworks/**` (reserva própria e nova prova de build).
 - F3: manter sem pin nem validação e registrar o limite. Nenhuma mudança.
 - Recomendação: F1, por não alterar as definições transplantadas.
+- Decidido pela OD-R143 §6.1 (#36/7607991283): F1, com a faixa `>=12.2.3 <13` sobre a versão upstream do npm; a revisão Wolfi `-rN` fica só como procedência, sem exigência nominal. A validação é `tests/contracts/test_npm_faixa_d_f.py`, que lê o npm instalado da evidência de cada unidade, confere o `engines.node` guardado com hash e devolve `SEM_BASELINE` para a unidade sem baseline (hoje a `nodejs22-dev`). Isso não declara a CL-15 aceita (OD-R143 §6.5).
 
 A prova hospedada de create-once repetido e de divergente recusado (T-7) segue o caminho da #26 e da #39: janela e limite de Actions registrados pelo Owner. Não é decisão nova.
 

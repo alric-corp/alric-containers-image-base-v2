@@ -290,7 +290,7 @@ class RefusalTests(unittest.TestCase):
                         self.assertIn(reason, last_json(done.stdout)['reason'])
 
     def test_the_same_spellings_cannot_hide_the_dotnet_route_packages(self):
-        pinned = '    - factory-aspnet-10=10.0.15-r0\n'
+        pinned = '    - factory-aspnet-10=10.0.16-r0\n'
         for new in ('  ? packages\n  : [factory-aspnet-10]\n', '  "pack\\x61ges":\n' + pinned,
                     '  !!str packages:\n' + pinned, '  &k packages:\n' + pinned,
                     '  <<: {packages: [factory-aspnet-10]}\n'):
@@ -354,7 +354,7 @@ class RefusalTests(unittest.TestCase):
     def test_an_indented_root_mapping_or_an_indented_contents_key_is_refused(self):
         """P2-1 of 7104975119: apko accepts a root mapping indented as a whole, so no line may be skipped there."""
         units = (('nodejs22', 'nodejs22', '  packages:\n    - image-base-nodejs-22\n', '[image-base-nodejs-22]'),
-                 ('dotnet10', 'dotnet10', '  packages:\n    - factory-aspnet-10=10.0.15-r0\n', '[factory-aspnet-10]'))
+                 ('dotnet10', 'dotnet10', '  packages:\n    - factory-aspnet-10=10.0.16-r0\n', '[factory-aspnet-10]'))
         before = 'linha indentada antes da primeira chave de topo'
         for unit, name, block, flow in units:
             def indent(text, width):

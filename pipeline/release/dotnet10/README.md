@@ -4,8 +4,8 @@ Pacotes da Factory com a distribuição oficial da Microsoft para Linux glibc, s
 
 | Pacote | Receita | Conteúdo | Imagem |
 |---|---|---|---|
-| `factory-aspnet-10` | `pipeline/melange/dotnet10.melange.yaml` | runtime ASP.NET Core 10.0.15 | `dotnet10` |
-| `factory-dotnet-10-sdk` | `pipeline/melange/dotnet10-dev.melange.yaml` | SDK 10.0.404, que traz o runtime 10.0.15 | `dotnet10-dev` |
+| `factory-aspnet-10` | `pipeline/melange/dotnet10.melange.yaml` | runtime ASP.NET Core 10.0.16 | `dotnet10` |
+| `factory-dotnet-10-sdk` | `pipeline/melange/dotnet10-dev.melange.yaml` | SDK 10.0.405, que traz o runtime 10.0.16 | `dotnet10-dev` |
 
 Derivado do laboratório da Codex 6, commit `7e575b3a0b0757a39836b5d683ec3de0754d2eb3`, revisado (#124/6964732850).
 
@@ -15,8 +15,8 @@ O conteúdo fica sob `/usr/share/dotnet`, com `/usr/bin/dotnet` apontando para o
 
 `upstream.json` fixa, para cada pacote e arquitetura, a URL e o SHA-512 do tarball oficial. Os hashes foram conferidos, iguais, nas duas fontes oficiais da Microsoft que o arquivo nomeia, cada uma com o SHA-256 da cópia lida:
 
-- `release.json` da 10.0.15 no repositório `dotnet/core`, num commit fixado (o histórico Git do GitHub registra quem publicou e quando);
-- o arquivo de checksums `10.0.15-sha.txt` de `builds.dotnet.microsoft.com`.
+- `release.json` da 10.0.16 no repositório `dotnet/core`, num commit fixado (o histórico Git do GitHub registra quem publicou e quando);
+- o arquivo de checksums `10.0.16-sha.txt` de `builds.dotnet.microsoft.com`.
 
 **O que cobre.** O `fetch` do melange baixa o tarball e o recusa se o SHA-512 não for o fixado, antes de qualquer extração. `check-recipe-pins.sh` falha quando uma receita diverge de `upstream.json` (pacote, versão, URL, SHA-512, `extract: false`, um `fetch` por arquitetura, nenhum `expected-sha256` ou `expected-none`). Assim, o conteúdo do APK é byte a byte o tarball que as duas fontes da Microsoft descrevem.
 
@@ -35,7 +35,9 @@ Ela entra na **troca de versão**, como conferência adicional de quem gera os n
 
 `coverage/assessment.json` registra o "não afetado" das quatro condições do zlib-ng 2.2.5 (THM-ZLIB-001, TOB-ZLIB-004, TOB-ZLIB-014, TOB-ZLIB-013). A análise está em #205/7006913754 e o PASS do Kiro Worker em #205/7007564624. As duas ressalvas P3 da revisão estão registradas no arquivo.
 
-A avaliação vale só para os bytes avaliados: por arquitetura, a `libSystem.IO.Compression.Native.so` (SHA-256, build-id e o conjunto exato de exports) e o `System.IO.Compression.dll` do runtime 10.0.15.
+A avaliação vale só para os bytes avaliados: por arquitetura, a `libSystem.IO.Compression.Native.so` (SHA-256, build-id e o conjunto exato de exports) e o `System.IO.Compression.dll` do runtime 10.0.16.
+
+O 10.0.16 foi medido em 2026-12-10 nos tarballs oficiais conferidos pelo SHA-512: a biblioteca nativa continua com zlib-ng 2.2.5 e o mesmo conjunto de exports do 10.0.15 (o método, aplicado aos tarballs do 10.0.15, reproduz os valores antes registrados). Mudaram só os SHA-256, os build-ids e o `System.IO.Compression.dll`. A análise do #205 e o PASS #205/7007564624 foram feitos sobre o 10.0.15 e não são reafirmados aqui: a extensão ao 10.0.16 depende da revisão independente deste commit, que não reanalisa o código gerenciado.
 
 `pipeline/scripts/dotnet_gate.py` roda no passo de build, antes de qualquer imagem. Ele retém a unidade (exit 1) se:
 - o assessment estiver ausente;

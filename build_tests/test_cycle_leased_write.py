@@ -31,6 +31,15 @@ class Destination(ls.InMemoryFencedDestination):
     def read(self):
         return policy.Observed(self.objects.get((DEST, KEY), 'base'), True)
 
+    after_inspect = None     # runs once after the guard's read of the record: the last moment before the put
+
+    def inspect_effect(self, destination, key):
+        effect = super().inspect_effect(destination, key)
+        hook, self.after_inspect = self.after_inspect, None
+        if hook:
+            hook()
+        return effect
+
 
 def setup(start=0.0):
     store = ls.InMemoryLeaseStore(start)
@@ -93,13 +102,12 @@ class FencingTest(unittest.TestCase):
         other = policy.WriteRequest('op-b', 'base', 'target-b')
         taken = []
 
-        def read_then_get_overtaken():
-            observed = dest.read()                      # old holder sees 'base', then is paused
+        def get_overtaken():                            # old holder reads, is guarded, then is paused
             store.advance(TTL)
             taken.append(run(manager, dest, 'cycle-b', other))
-            return observed
 
-        old = run(manager, dest, 'cycle-a', read=read_then_get_overtaken)
+        dest.after_inspect = get_overtaken
+        old = run(manager, dest, 'cycle-a')
         self.assertEqual(taken[0].outcome, lw.WRITTEN)
         self.assertEqual((old.outcome, old.reason, old.token), (lw.REFUSED, 'LEASE_FENCED', 1))
         self.assertEqual(dest.objects[(DEST, KEY)], 'target-b')
@@ -115,13 +123,12 @@ class FencingTest(unittest.TestCase):
         store, manager, _ = setup()
         dest = Unfenced()
 
-        def read_then_get_overtaken():
-            observed = dest.read()
+        def get_overtaken():
             store.advance(TTL)
             run(manager, dest, 'cycle-b', policy.WriteRequest('op-b', 'base', 'target-b'))
-            return observed
 
-        old = run(manager, dest, 'cycle-a', read=read_then_get_overtaken)
+        dest.after_inspect = get_overtaken
+        old = run(manager, dest, 'cycle-a')
         self.assertEqual(old.outcome, lw.WRITTEN)         # the limit the contract names: no fencing here
         self.assertEqual(dest.objects[(DEST, KEY)], 'target-1')
 
@@ -208,6 +215,88 @@ class StoreFailureTest(unittest.TestCase):
         result = run(manager, dest, 'cycle-a', read=read_then_lose)
         self.assertEqual(result.outcome, lw.WRITTEN)        # nobody had written a higher token yet
         self.assertEqual(ls.decode_lease(store.read(DEST)[0]).holder, 'cycle-b')   # release did not touch it
+
+
+class PersistedThenFencedTest(unittest.TestCase):
+    """A destination that can only notice afterwards reports PersistedThenFenced, never a refusal."""
+
+    def test_stored_then_detected_is_its_own_outcome(self):
+        class Late(Destination):
+            def write(self, destination, key, payload, token):
+                self.objects[(destination, key)] = payload
+                self.writes.append((destination, key, payload, token))
+                raise ls.PersistedThenFenced(destination, key, token, token + 1)
+
+        _, manager, _ = setup()
+        dest = Late()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason, result.token, result.destination, result.key),
+                         (lw.PERSISTED_THEN_FENCED, 'EFFECT_PERSISTED_LEASE_LOST', 1, DEST, KEY))
+        self.assertEqual(dest.objects[(DEST, KEY)], 'target-1')           # the effect is not hidden
+        self.assertNotIn(result.outcome, (lw.REFUSED, lw.WRITTEN))
+        self.assertFalse(issubclass(ls.PersistedThenFenced, ls.StaleToken))
+
+    def test_fence_not_raised_is_unconfirmed_and_never_a_confirmed_loss_or_a_success(self):
+        class Contended(Destination):
+            def write(self, destination, key, payload, token):
+                self.objects[(destination, key)] = payload
+                raise ls.FenceNotRaised(destination, key, token)
+
+        _, manager, _ = setup()
+        dest = Contended()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason, result.token, result.destination, result.key),
+                         (lw.PERSISTED_UNCONFIRMED, 'EFFECT_PERSISTED_FENCE_NOT_RAISED', 1, DEST, KEY))
+        self.assertNotIn(result.outcome, (lw.REFUSED, lw.WRITTEN, lw.PERSISTED_THEN_FENCED))
+        self.assertEqual(dest.objects[(DEST, KEY)], 'target-1')           # the effect is not hidden
+        self.assertFalse(issubclass(ls.FenceNotRaised, ls.PersistedThenFenced))
+
+    def test_stale_effect_found_by_the_write_is_a_hold_with_nothing_stored(self):
+        class Found(Destination):
+            def write(self, destination, key, payload, token):
+                raise ls.StaleEffectFound(destination, key, token, token - 1)
+
+        _, manager, _ = setup()
+        dest = Found()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason, result.destination, result.key),
+                         (lw.HOLD, 'STALE_EFFECT_PRESERVED', DEST, KEY))
+        self.assertEqual(dest.objects, {})
+
+    def test_destination_moved_before_the_first_put_is_a_hold_with_nothing_stored(self):
+        class Moved(Destination):
+            def write_bound(self, destination, key, payload, token, examined):
+                raise ls.DestinationMoved(destination, key, token)
+
+        _, manager, _ = setup()
+        dest = Moved()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason, result.destination, result.key),
+                         (lw.HOLD, 'DESTINATION_DIVERGED', DEST, KEY))
+        self.assertEqual(dest.objects, {})
+
+    def test_the_write_is_bound_to_the_record_the_guard_examined(self):
+        seen = []
+
+        class Spy(Destination):
+            def write_bound(self, destination, key, payload, token, examined):
+                seen.append(examined)
+                return super().write_bound(destination, key, payload, token, examined)
+
+        _, manager, _ = setup()
+        dest = Spy()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual(result.outcome, lw.WRITTEN)
+        self.assertEqual(seen, [ls.StoredEffect(None, None, False)])
+
+    def test_refusal_before_the_write_counts_zero_writes(self):
+        store, manager, dest = setup()
+        other = policy.WriteRequest('op-b', 'newer', 'target-b')
+        dest.write(DEST, KEY, 'newer', 9)
+        before = list(dest.writes)
+        result = run(manager, dest, 'cycle-a', other)
+        self.assertEqual((result.outcome, result.reason), (lw.REFUSED, 'LEASE_FENCED'))
+        self.assertEqual(dest.writes, before)
 
 
 class ChainStoreTest(unittest.TestCase):
