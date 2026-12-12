@@ -1414,12 +1414,20 @@ class Run:
             verdict = layer_result
         self.end(case, verdict, layer_note)
 
+    @staticmethod
+    def layer_digests(image: test_images.ConformanceImage) -> list:
+        """The digests of the ``layers`` of the manifests of ``image``, in order; the configs are not layers."""
+        return [descriptor['digest'] for child in image.children
+                for descriptor in json.loads(child.text).get('layers', []) if isinstance(descriptor, dict)
+                and isinstance(descriptor.get('digest'), str)]
+
     def layer_check(self, case: CaseRecord, image: test_images.ConformanceImage) -> tuple:
         """TE-1w: BatchCheckLayerAvailability of one layer of A that this run sent and the repository
-        confirmed, in the conformance repository, before the cleanup. Counts only a 200 that reports exactly
-        that digest AVAILABLE and no failure. A 200 that reports it another way is DIVERGENTE; an error, a
-        refusal or no confirmed layer does not conclude."""
-        digest = next((blob.digest for blob in image.blobs if blob.digest in self.layers), None)
+        confirmed, in the conformance repository, before the cleanup. The digest is one of the ``layers`` of a
+        manifest of A, never its config. Counts only an HTTP status of exactly 200 that reports exactly that
+        digest AVAILABLE and no failure. Any other answer that concluded is DIVERGENTE; an error, a refusal or
+        no confirmed layer does not conclude."""
+        digest = next((layer for layer in self.layer_digests(image) if layer in self.layers), None)
         if digest is None:
             return INCONCLUSIVO, 'TE-1w: no layer of A was confirmed, the check was not made'
         ok, answer = self.step(case, 'BatchCheckLayerAvailability of a layer of A (TE-1w)',
@@ -1428,6 +1436,11 @@ class Run:
                                    layerDigests=[digest]))
         if ok != 'ok':
             return INCONCLUSIVO, f'TE-1w: the check did not conclude: {error_pair(answer)}'
+        calls = [call for call in case.steps[-1].get('calls', [])
+                 if call['operation'] == 'BatchCheckLayerAvailability']
+        status = calls[0].get('status') if len(calls) == 1 else None
+        if status != 200:
+            return DIVERGENTE, f'TE-1w: the status of the answer is {status}, not exactly 200'
         layers, failures = answer.get('layers'), answer.get('failures')
         if not failures and isinstance(layers, list) and len(layers) == 1 and isinstance(layers[0], dict) \
                 and layers[0].get('layerDigest') == digest and layers[0].get('layerAvailability') == 'AVAILABLE':

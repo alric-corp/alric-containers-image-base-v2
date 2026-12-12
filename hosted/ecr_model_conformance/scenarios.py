@@ -99,6 +99,10 @@ class Observation:
     outcome: ECROutcome
     note: str = ""
     verdict: Optional[Verdict] = None
+    # E-5, TE-3: the digest of a layer this scenario seeded in its repository. A real run may read it back
+    # with BatchCheckLayerAvailability after the scenario and before the teardown (``RealBackend.layer_probe``).
+    # It is not part of the verdict: the scenario's M/H result never depends on it.
+    te3_layer: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -270,7 +274,8 @@ def _put_image() -> list:
             o.response.get("image", {}).get("imageId", {}).get("imageDigest") == IMG["A"].digest
         return Observation(o, f"returned digest == sha256(exact text): {digest_ok}",
                            verdict=expect_returned(o, digest_ok,
-                                                   "stored digest == sha256(exact manifest text)"))
+                                                   "stored digest == sha256(exact manifest text)"),
+                           te3_layer=IMG["A"].child_manifests()[0].layer_digest)
     out.append(Scenario("SC-M08", ("M-08", "H-20"), "D (sha256), H-20 (UTF-8 of the string) / "
                          "AWS-IDET, OCI-IMG",
                          "the stored digest is sha256 of the exact manifest text; reserialising "
@@ -740,22 +745,6 @@ def _batch_check_layers() -> list:
                            verdict=expect_returned(o, ok, "AVAILABLE/ARCHIVED reported per blob"))
     out.append(Scenario("SC-M44", ("M-44",), "D; absent is H-18; malformed is H-26 / AWS-BCLA",
                          "layers reported AVAILABLE or ARCHIVED, scoped to one repository", run_m44))
-
-    def run_te3(b):  # one layer the repository holds, by digest, in its own repository (E-5, TE-3)
-        _mk(b)
-        available = images._blob("avail")
-        b.seed_blobs(ACCOUNT, REGION, REPO, available)
-        o = b.batch_check_layer_availability(ACCOUNT, REGION, repositoryName=REPO, layerDigests=[available])
-        reported = o.response.get("layers") if isinstance(o, Returned) else None
-        ok = isinstance(o, Returned) and not o.response.get("failures") and isinstance(reported, list) \
-            and len(reported) == 1 and reported[0].get("layerDigest") == available \
-            and reported[0].get("layerAvailability") == "AVAILABLE"
-        return Observation(o, f"layer {available} reported AVAILABLE, no failure: {ok}",
-                           verdict=expect_returned(o, ok, "the seeded layer is reported AVAILABLE, no failure"))
-    out.append(Scenario("SC-TE3", (), "D / AWS-BCLA; the pair ecr:BatchCheckLayerAvailability@TE-3 "
-                         "(CL-10 §4.10, E-5)",
-                         "a layer seeded in the scenario repository is reported AVAILABLE by its exact digest, "
-                         "with no failure", run_te3, xref="TE-3 (E-5)"))
     return out
 
 

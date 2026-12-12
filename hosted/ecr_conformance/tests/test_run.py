@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import itertools
+import json
 import unittest
 from unittest import mock
 
@@ -49,6 +50,15 @@ class E5PairsTests(support.OfflineCase):
         ecr.layer_availability = 'ARCHIVED'
         code, report, _ = self.run_main(ecr)
         self.assertEqual((code, results(report)['K-05']), (rc.EXIT_DIVERGENT, rc.DIVERGENTE))
+
+    def test_te1w_only_a_status_of_exactly_200_counts(self):
+        ecr = support.FakeEcr()
+        ecr.layer_status = 201          # the layer is reported AVAILABLE, with no failure, but the status is 201
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual((code, results(report)['K-05']), (rc.EXIT_DIVERGENT, rc.DIVERGENTE))
+        k05 = next(c for c in report['cases'] if c['id'] == 'K-05')
+        self.assertIn('not exactly 200', ' '.join(k05['notes']))
+        self.assertEqual(k05['steps'][-1]['calls'][0]['status'], 201)
 
     def test_te1w_403_leaves_k05_inconclusive_and_exits_5(self):
         ecr = support.FakeEcr()
@@ -128,7 +138,10 @@ class HappyPathTests(support.OfflineCase):
         self.assertEqual(set(params), {'registryId', 'repositoryName', 'layerDigests'})
         self.assertEqual((params['registryId'], params['repositoryName']), (support.ACCOUNT, support.REPOSITORY))
         self.assertEqual(len(params['layerDigests']), 1)
-        self.assertIn(params['layerDigests'][0], [blob.digest for blob in A.blobs])
+        layers = [descriptor['digest'] for child in A.children for descriptor in json.loads(child.text)['layers']]
+        configs = [json.loads(child.text)['config']['digest'] for child in A.children]
+        self.assertIn(params['layerDigests'][0], layers)        # a layer of the manifest ...
+        self.assertNotIn(params['layerDigests'][0], configs)    # ... never its config
         operations = [operation for operation, _ in self.ecr.calls]
         last_layer = max(index for index, operation in enumerate(operations) if operation == 'CompleteLayerUpload'
                          and index < indexes[0])

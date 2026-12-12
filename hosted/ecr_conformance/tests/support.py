@@ -223,6 +223,7 @@ class FakeEcr:
         self.images = {}       # (repository, digest) -> {'manifest', 'type', 'tags'}
         self.layers = set()    # (repository, digest)
         self.layer_availability = 'AVAILABLE'  # what BatchCheckLayerAvailability says of a stored layer
+        self.layer_status = 200                # the HTTP status of its answer
         self.uploads = {}
         self.calls = []        # (operation, params)
         self.identical_push = identical_push
@@ -436,7 +437,7 @@ class FakeEcr:
                 layers.append({'layerDigest': digest, 'layerAvailability': self.layer_availability})
             else:
                 layers.append({'layerDigest': digest, 'layerAvailability': 'UNAVAILABLE'})
-        return 200, {'layers': layers, 'failures': failures}
+        return self.layer_status, {'layers': layers, 'failures': failures}
 
     def BatchDeleteImage(self, params):
         repository = self._repository(params)

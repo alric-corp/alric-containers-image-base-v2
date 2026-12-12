@@ -175,7 +175,8 @@ class K04Tests(StubberCase):
 
 class LayerCheckTests(StubberCase):
     """TE-1w: BatchCheckLayerAvailability of one layer of A, sent and confirmed by this run."""
-    LAYER = A.blobs[0].digest
+    LAYER = json.loads(A.children[0].text)['layers'][0]['digest']      # a layer of the manifest, not its config
+    CONFIG = json.loads(A.children[0].text)['config']['digest']
 
     def setUp(self):
         super().setUp()
@@ -184,6 +185,7 @@ class LayerCheckTests(StubberCase):
         self.case = self.run.cases['K-05']
 
     def answer(self, layers, failures=()):
+        # a Stubber answer always carries the status 200: the exact-200 rule is pinned end to end in test_run
         self.raw.add_response('batch_check_layer_availability', {'layers': list(layers), 'failures': list(failures)},
                               self.request)
 
@@ -199,6 +201,18 @@ class LayerCheckTests(StubberCase):
         self.assertEqual(step['step'], 'BatchCheckLayerAvailability of a layer of A (TE-1w)')
         self.assertEqual(step['calls'][0]['request']['repositoryName'], REPOSITORY)
         self.assertEqual(step['calls'][0]['request']['layerDigests'], [self.LAYER])
+
+    def test_the_digest_asked_is_a_layer_of_the_manifest_and_never_its_config(self):
+        self.assertNotEqual(self.LAYER, self.CONFIG)
+        self.assertEqual(rc.Run.layer_digests(A)[0], self.LAYER)
+        self.assertNotIn(self.CONFIG, rc.Run.layer_digests(A))
+        self.run.layers[:] = [self.CONFIG]                    # only the config was confirmed
+        self.assertEqual(self.run.layer_check(self.case, A)[0], rc.INCONCLUSIVO)
+        self.assertEqual(self.case.steps, [])                 # and nothing was sent
+        self.run.layers[:] = [self.CONFIG, self.LAYER]        # both confirmed: the layer is the one asked
+        self.answer([self.available()])
+        self.assertEqual(self.run.layer_check(self.case, A)[0], rc.CONFORME)
+        self.assertEqual(self.case.steps[-1]['calls'][0]['request']['layerDigests'], [self.LAYER])
 
     def test_a_layer_reported_any_other_way_diverges(self):
         for label, layers, failures in (
