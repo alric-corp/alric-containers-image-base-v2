@@ -139,6 +139,8 @@
     {"id": "independent_read", "env": "DEV", "read_only": true, "status": "DEV completo", "workflows": ["aws-readonly-proof.yml", "independent-read-dev.yml"],
      "workflow_reads": {"aws-readonly-proof.yml": {"status": "leituras da Prova A (#207): as de needs sao concedidas pela inline; as de outside_needs nao fazem parte de needs nem de nenhuma classe da role, sao lidas so para medir o que a role nega, e nao ampliam necessidade nem permissao", "outside_needs": ["cloudtrail:LookupEvents", "config:DescribeConfigurationRecorderStatus", "config:DescribeConfigurationRecorders", "config:GetResourceConfigHistory"]}},
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]}},
+    {"id": "verifier_conformance", "env": "DEV", "read_only": true, "status": "DEV: entrada protegida de conformidade do verificador (M3-11, #35); so por workflow_dispatch na develop; le o registro do release (P-1, P-2) e o ECR nominal (P-4a, P-4c) e roda TRUST e SCAN em ferramentas sem rede; a guarda de operacoes AWS do processo recusa toda escrita; nenhuma classe nova", "workflows": ["verifier-conformance-dev.yml"],
+     "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"], "P-4c": ["ecr:GetDownloadUrlForLayer"]}},
     {"id": "s3_records_preflight_read", "env": "DEV", "read_only": true, "consumed_by": "#237", "status": "DEV: as quatro leituras do preflight constam na inline DEV. Um erro de acesso mantem HOLD na execucao.", "workflows": [],
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:ListBucket"]}},
     {"id": "retry_remediate", "env": "DEV", "read_only": false, "carried_by": ["promote-dev.yml"], "status": "sem workflow proprio: so o --resume roda no promote-dev; a CLI reconcile --mode repair nao tem workflow e roda os gates de destino (GetBucketPolicy); escrita igual a de promote_dev", "workflows": [],
@@ -178,7 +180,8 @@
     {"file": "release-register-dev.yml", "function": "release_register", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "resumo-diario.yml", "function": "daily_summary", "triggers": ["workflow_dispatch"], "id_token": false, "assumes_role": false},
     {"file": "self-healing-detection-dev.yml", "function": "self_healing_detection", "triggers": ["workflow_dispatch"], "id_token": false, "assumes_role": false},
-    {"file": "sign-dev.yml", "function": "sign", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true}
+    {"file": "sign-dev.yml", "function": "sign", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
+    {"file": "verifier-conformance-dev.yml", "function": "verifier_conformance", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true}
   ],
   "risks": [
     {"id": "R-ISOL", "title": "Isolamento so por verificacao de codigo nao vale quando a mesma role permite a operacao",
