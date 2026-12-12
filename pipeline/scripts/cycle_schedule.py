@@ -1674,22 +1674,21 @@ class _GapRereads:
     next complete scan fit in what is left of the clock deadline, and the scan in what is left of the request budget? If not, no wait
     is made and the next read is refused (``DeadlineExceeded`` or ``BudgetExceeded``, which the reader of the destination records
     as the page problem): the readings already made stay in the diagnostic, the gate is HOLD ``ACTIVE_RUNS_NOT_READ`` inside the
-    deadline, and nothing partial frees the destination. The scan after the wait is estimated as the slowest request seen so far
-    times the requests of a complete scan (one page of each of the five statuses, or more when a scan made more).
-    shortcut: the estimate takes the slowest request seen as the cost of each one to come; a read slower than every one before it
-    is still cut by the deadline of the read itself (``bounded_by``), never by this estimate."""
+    deadline, and nothing partial frees the destination. Each request is timed by itself, and the cost kept is the slowest single
+    request of any scan of the evaluation (never an average of a scan, never only the last scan). The scan after the wait is
+    estimated as that cost times the requests of a complete scan: five (one page of each of the five statuses), or the most that
+    any scan made when that is more. The wait starts only if ``wait + cost * requests`` fits in the time left.
+    shortcut: the cost kept is the slowest request seen, taken as the cost of each one to come; a read slower than every one
+    before it is still cut by the deadline of the read itself (``bounded_by``), never by this estimate."""
 
     SCAN_REQUESTS = len(adapter.ACTIVE_STATUSES)
 
     def __init__(self, reader, deadline, sleep, waits):
         self._reader, self._deadline, self._sleep, self._waits = reader, deadline, sleep, list(waits)
-        self._mark = self._now()
-        self._seconds_per_request = 0.0
+        self._made = self._reader.made
+        self._seconds_per_request = 0.0   # the slowest single request seen, in seconds
         self._scan_requests = self.SCAN_REQUESTS
         self._refused = None     # the exception name of the refusal, once a wait did not fit
-
-    def _now(self):
-        return (self._deadline.left() if self._deadline is not None else None, self._reader.made)
 
     @property
     def last_rate(self):
@@ -1700,18 +1699,19 @@ class _GapRereads:
             raise DeadlineExceeded('the wait and the next reread do not fit in what is left of the deadline')
         if self._refused == 'BudgetExceeded':
             raise BudgetExceeded('the next reread does not fit in what is left of the requests')
-        return self._reader.get(path, query)
+        before = self._deadline.left() if self._deadline is not None else None
+        try:
+            return self._reader.get(path, query)
+        finally:   # the time of this request alone, also when it failed: the slowest one of the evaluation is kept
+            if before is not None:
+                self._seconds_per_request = max(self._seconds_per_request, before - self._deadline.left())
 
     def scan_ended(self):
-        """A complete scan ended: learn what it cost. It never refuses (the immediate reread is not a wait)."""
-        left, made = self._now()
-        before_left, before_made = self._mark
-        requests = made - before_made
-        if requests > 0:
-            self._scan_requests = max(self._scan_requests, requests)
-            if left is not None:
-                self._seconds_per_request = max(self._seconds_per_request, (before_left - left) / requests)
-        self._mark = (left, made)
+        """A complete scan ended: learn how many requests it made. It never refuses (the immediate reread is not a wait)."""
+        made = self._reader.made
+        if made > self._made:
+            self._scan_requests = max(self._scan_requests, made - self._made)
+        self._made = made
 
     def before_wait(self):
         self.scan_ended()
@@ -1725,7 +1725,7 @@ class _GapRereads:
         self._waits.pop(0)
         if self._refused is None:
             (time.sleep if self._sleep is None else self._sleep)(seconds)
-        self._mark = self._now()
+        self._made = self._reader.made
 
 
 class Evaluation:

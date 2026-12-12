@@ -1652,6 +1652,62 @@ class GateTests(unittest.TestCase):
                         self.assertEqual(gate['readings'][-1]['listings'][0]['error'], 'DeadlineExceeded')
                         self.assertEqual(len(gate['readings']), k + 3)
 
+    def uneven_gap(self, clock, costs):
+        """A simulation whose listing of ``in_progress`` counts two runs and returns one (the slot of 04:17Z of 11/12: total 2, one row,
+        then an empty page 2), so each scan reads page 1 and page 2. ``costs`` is {(scan, page): seconds} on the fake ``clock``; the
+        scan number counts the page-1 reads. Returns the simulation."""
+        sim = self.eligible()
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        original, scan = sim.get, [0]
+
+        def get(path, query):
+            if path == f'/repos/{R}/actions/runs' and query.get('status') == 'in_progress':
+                scan[0] += query['page'] == 1
+                clock[0] += costs.get((scan[0], query['page']), 0.25)
+                rows = [{'id': 99, 'path': '.github/workflows/not-watched.yml', 'status': 'in_progress'}] if query['page'] == 1 else []
+                return 200, {'total_count': 2, 'workflow_runs': rows}
+            return original(path, query)
+        sim.get = get
+        return sim
+
+    def test_the_wait_uses_the_slowest_request_of_the_scan_not_its_average(self):
+        # page 1 takes 0.25 s and page 2 takes 8 s in each of the first two scans: they end at 573.5 s of 600 s. The average of a
+        # scan is 4.125 s (5 + 5 * 4.125 = 25.6 s, under the 26.5 s left); the slowest request is 8 s (5 + 5 * 8 = 45 s, over it).
+        clock = [0.0]
+        sim = self.uneven_gap(clock, {(1, 2): 8.0, (2, 2): 8.0, (3, 2): 8.0})
+        naps = Naps(clock)
+        ev = evaluation(sim, sha=NEW, sleep=naps)
+        ev.deadline = schedule.Deadline(lambda: clock[0], 600)
+        clock[0] = 600 - 26.5 - 16.5      # the scans below take 2 * 8.25 s
+        gate = ev.active_runs()
+        self.assertEqual(list(naps), [])
+        self.assertLessEqual(clock[0], 600)
+        self.assertEqual((gate['state'], gate['code']), ('HOLD', 'ACTIVE_RUNS_NOT_READ'))
+        self.assertEqual([r['state'] for r in gate['readings']], ['UNKNOWN'] * 3)   # the two scans and the refusal
+        self.assertEqual(gate['readings'][-1]['listings'][0]['error'], 'DeadlineExceeded')
+
+    def test_the_slowest_request_of_any_scan_is_kept_when_a_fast_scan_follows_a_slow_one(self):
+        # the first scan has one request of 8 s; the second and the later ones take 0.25 s. The cost kept is 8 s, not 0.25 s
+        # (the last scan): the first wait needs 5 + 5 * 8 = 45 s of the time left, which is 8.25 s less than the deadline at the start.
+        waits = runner.DESTINATION_GAP_WAITS
+        for slack, fits in ((0, True), (-0.001, False), (30, True)):
+            with self.subTest(slack=slack):
+                clock = [0.0]
+                sim, _ = self.gap()
+                self.ticking(sim, clock, {1: 8.0}, default=0.25)
+                naps = Naps(clock)
+                ev = evaluation(sim, sha=NEW, sleep=naps)
+                deadline = 8.25 + waits[0] + 5 * 8.0 + slack
+                ev.deadline = schedule.Deadline(lambda: clock[0], deadline)
+                gate = ev.active_runs()
+                self.assertEqual(list(naps)[:1], [waits[0]] if fits else [])
+                self.assertLessEqual(clock[0], deadline)
+                self.assertFalse(ev.deadline.hit)
+                self.assertEqual((gate['state'], gate['code']), ('HOLD', 'ACTIVE_RUNS_NOT_READ'))
+                if not fits:
+                    self.assertEqual(gate['readings'][-1]['listings'][0]['error'], 'DeadlineExceeded')
+                    self.assertEqual(len(gate['readings']), 3)
+
     def test_each_wait_starts_only_when_the_next_scan_fits_in_the_requests_that_are_left(self):
         # two reads are made before the first wait; a complete scan is estimated at five
         for limit, expected in ((6, []), (7, [5]), (8, [5, 15])):
