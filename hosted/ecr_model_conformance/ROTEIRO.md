@@ -130,7 +130,7 @@ backend do modelo (fase 0), toda hipótese alternável é forçada, então todo 
 executa — um `NOT_EXECUTED` aqui reprova a execução; o `NOT_EXECUTED` é o estado
 esperado só na fase 1, onde o backend real observa a leitura em vez de forçá-la.
 
-Resultado desta execução (fase 0): **comportamentos 50/50, hipóteses 29/29, 73
+Resultado desta execução (fase 0): **comportamentos 50/50, hipóteses 29/29, 74
 cenários (11 hipóteses alternáveis), 0 FAIL, 0 erros, 0 NOT_EXECUTED,
 model_cross_check: passed, teardown_contract: passed, h04_oracle: passed**, em
 Python 3.12 e 3.15.
@@ -193,6 +193,7 @@ por `--roteiro`; qualquer edição no catálogo deve ser refletida regerando-a.
 | SC-M42 | M-42 | D / OCI-DIST, COSIGN-SIG, AWS-UG-TAG | — | a legacy 'sha256-<hex>.sig' tag is an ordinary (immutable) tag, never a referrer | [PASS] legacy .sig tag is not a referrer: True | confirma/refuta contra o ECR real |
 | SC-M43 | M-43 H-16 | D; depth is H-16 / OCI-IMG | — | a referrer can itself have referrers; the model fixes no copy depth | [PASS] a referrer has its own referrer: True | confirma/refuta contra o ECR real |
 | SC-M44 | M-44 | D; absent is H-18; malformed is H-26 / AWS-BCLA | — | layers reported AVAILABLE or ARCHIVED, scoped to one repository | [PASS] AVAILABLE/ARCHIVED reported per blob: True | confirma/refuta contra o ECR real |
+| SC-TE3 |  | D / AWS-BCLA; the pair ecr:BatchCheckLayerAvailability@TE-3 (CL-10 §4.10, E-5) | TE-3 (E-5) | a layer seeded in the scenario repository is reported AVAILABLE by its exact digest, with no failure | [PASS] layer sha256:a477a98a5f39d37dcc2796f854629c9485683e6ea99d4d9ad6d983f8c7f0762b reported AVAILABLE, no failure: True | confirma/refuta contra o ECR real |
 | SC-M45 | M-45 | D; absent name H-28; cross-account list H-11 / AWS-DR | — | 1-100 names; 1-1000 default 100; no pagination with names; ARN/URI as in the example | [PASS] two named repositories described: 2 | confirma/refuta contra o ECR real |
 | SC-M46 | M-46 H-02 | D (opaque, absent at end), H-02 (cursor) / AWS-DI, AWS-LIR, AWS-DR | — | opaque token, absent on the last page; with the state still, no item repeated or dropped and the set is page-size independent | [PASS] all 5 items across 3 pages, no dup/drop: True | confirma/refuta contra o ECR real |
 | SC-M47 | M-47 H-26 | H-26, S | — | InvalidParameterException: a token unknown or from another query; the same token may be reused | [PASS] a forged / foreign nextToken | confirma/refuta contra o ECR real |
@@ -479,8 +480,8 @@ explícito), SC-M03 (`grant_account`, F4), SC-M05 (regras de nome sobre nomes se
 prefixo), SC-M17 (prevê `Unsupported`, que fala do modelo e não do ECR), SC-M24,
 SC-H-24, SC-M26 e SC-M36 (`set_image_status`), SC-M44 (`set_blob_availability`), SC-M49
 e SC-FAULT (faltas injetadas). As 11 hipóteses alternáveis também ficam
-`NOT_EXECUTED`, porque o backend real não força leitura. São 24 de 73; os outros 49
-rodam. Contra o modelo, atrás de um dublê do cliente, os 49 reproduzem o resultado da
+`NOT_EXECUTED`, porque o backend real não força leitura. São 24 de 74; os outros 50
+rodam. Contra o modelo, atrás de um dublê do cliente, os 50 reproduzem o resultado da
 fase 0 (teste offline).
 
 O que a execução ainda exige, nenhum item preparado aqui: o workflow no `develop` (a

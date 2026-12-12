@@ -9,6 +9,7 @@ from hosted.ecr_conformance.tests import support
 
 ACCOUNT, REPOSITORY, ABSENT = support.ACCOUNT, support.REPOSITORY, support.ABSENT
 OWNED = 'sha256:' + 'a' * 64
+LAYER = 'sha256:' + 'c' * 64      # a layer the run sent and the repository confirmed (TE-1w)
 
 
 class BoundaryCase(support.OfflineCase):
@@ -18,7 +19,8 @@ class BoundaryCase(support.OfflineCase):
         operations = rc.RAW_OPERATIONS if label == 'raw' else rc.DRIVER_OPERATIONS
         reads = frozenset({REPOSITORY, ABSENT}) if label == 'raw' else frozenset({REPOSITORY})
         self.boundary = rc.Boundary(service='ecr', account=ACCOUNT, operations=operations, reads=reads,
-                                    writes=frozenset({REPOSITORY}), owned=lambda: frozenset({OWNED}))
+                                    writes=frozenset({REPOSITORY}), owned=lambda: frozenset({OWNED}),
+                                    layers=lambda: frozenset({LAYER}))
         self.recorder = rc.Recorder(label, support.Clock().now, support.Clock().monotonic)
         rc.instrument(client, label=label, boundary=self.boundary, recorder=self.recorder)
         return client
@@ -52,6 +54,44 @@ class RawClientTests(BoundaryCase):
             'registryId': ACCOUNT, 'repositoryName': ABSENT}), [])
         self.assertTrue(self.boundary.problems('PutImage', {
             'registryId': ACCOUNT, 'repositoryName': ABSENT}))
+
+    def test_a_layer_check_of_a_layer_the_run_sent_in_the_conformance_repository_goes_through(self):
+        # TE-1w: the one admitted form of BatchCheckLayerAvailability
+        self.assertEqual(self.boundary.problems('BatchCheckLayerAvailability', {
+            'registryId': ACCOUNT, 'repositoryName': REPOSITORY, 'layerDigests': [LAYER]}), [])
+        self.raw.batch_check_layer_availability(registryId=ACCOUNT, repositoryName=REPOSITORY, layerDigests=[LAYER])
+        self.assertEqual(self.ecr.operations(), ['BatchCheckLayerAvailability'])
+        self.assertEqual(self.boundary.refused, [])
+
+    def test_every_other_form_of_a_layer_check_is_refused_before_it_is_sent(self):
+        other = 'sha256:' + 'd' * 64
+        for label, params in (
+                ('the absent name', {'repositoryName': ABSENT, 'layerDigests': [LAYER]}),
+                ('another repository', {'repositoryName': 'image-base-go1-26', 'layerDigests': [LAYER]}),
+                ('no repository', {'layerDigests': [LAYER]}),
+                ('a layer the run did not send', {'repositoryName': REPOSITORY, 'layerDigests': [other]}),
+                ('an image digest of the run', {'repositoryName': REPOSITORY, 'layerDigests': [OWNED]}),
+                ('two layers', {'repositoryName': REPOSITORY, 'layerDigests': [LAYER, LAYER]}),
+                ('no layers', {'repositoryName': REPOSITORY, 'layerDigests': []}),
+                ('a digest that is not a list', {'repositoryName': REPOSITORY, 'layerDigests': LAYER}),
+                ('no digests', {'repositoryName': REPOSITORY}),
+                ('a token', {'repositoryName': REPOSITORY, 'layerDigests': [LAYER], 'nextToken': 't'})):
+            with self.subTest(label=label):
+                self.assertTrue(self.boundary.problems('BatchCheckLayerAvailability',
+                                                       dict(params, registryId=ACCOUNT)))
+        self.assertTrue(self.boundary.problems('BatchCheckLayerAvailability', {
+            'registryId': '111122223333', 'repositoryName': REPOSITORY, 'layerDigests': [LAYER]}))
+        self.assertRefused(lambda: self.raw.batch_check_layer_availability(
+            registryId=ACCOUNT, repositoryName=ABSENT, layerDigests=[LAYER]))
+        self.assertRefused(lambda: self.raw.batch_check_layer_availability(
+            registryId=ACCOUNT, repositoryName=REPOSITORY, layerDigests=[OWNED]))
+
+    def test_the_default_boundary_knows_no_layer_and_refuses_the_check(self):
+        boundary = rc.Boundary(service='ecr', account=ACCOUNT, operations=rc.RAW_OPERATIONS,
+                               reads=frozenset({REPOSITORY, ABSENT}), writes=frozenset({REPOSITORY}),
+                               owned=lambda: frozenset({OWNED}))
+        self.assertTrue(boundary.problems('BatchCheckLayerAvailability', {
+            'registryId': ACCOUNT, 'repositoryName': REPOSITORY, 'layerDigests': [LAYER]}))
 
     def test_describe_repositories_without_names_is_refused(self):
         self.assertRefused(lambda: self.raw.describe_repositories(registryId=ACCOUNT))
@@ -117,8 +157,6 @@ class RawClientTests(BoundaryCase):
         self.assertRefused(lambda: self.raw.update_image_storage_class(
             registryId=ACCOUNT, repositoryName=REPOSITORY, imageId={'imageTag': 'stable'},
             targetStorageClass='ARCHIVE'))
-        self.assertRefused(lambda: self.raw.batch_check_layer_availability(
-            registryId=ACCOUNT, repositoryName=REPOSITORY, layerDigests=[OWNED]))
         self.assertRefused(lambda: self.raw.get_authorization_token())
 
     def test_the_controls_inside_the_boundary_are_sent_once(self):
@@ -135,6 +173,10 @@ class DriverClientTests(BoundaryCase):
     def setUp(self):
         super().setUp()
         self.driver = self.client('driver')
+
+    def test_the_driver_client_does_not_check_layers(self):
+        self.assertRefused(lambda: self.driver.batch_check_layer_availability(
+            registryId=ACCOUNT, repositoryName=REPOSITORY, layerDigests=[LAYER]))
 
     def test_the_driver_client_never_reaches_the_absent_name_nor_writes_layers(self):
         self.assertRefused(lambda: self.driver.describe_images(registryId=ACCOUNT, repositoryName=ABSENT,

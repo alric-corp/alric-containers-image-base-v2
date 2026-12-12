@@ -85,7 +85,19 @@ class K03Tests(StubberCase):
 
 
 class K04Tests(StubberCase):
-    def expect(self, describe, batch):
+    REPOSITORIES = {'registryId': ACCOUNT, 'repositoryNames': [ABSENT]}
+
+    def expect(self, describe, batch, repositories=(400, 'RepositoryNotFoundException')):
+        self._expect_h31_reads(describe, batch)
+        # the registry-level read of the absent name (TE-2) comes last, after the two H-31 reads
+        if repositories[0] == 200:
+            self.raw.add_response('describe_repositories', {'repositories': [{
+                'registryId': ACCOUNT, 'repositoryName': ABSENT}]}, self.REPOSITORIES)
+        else:
+            self.raw.add_client_error('describe_repositories', repositories[1], 'x', repositories[0],
+                                      expected_params=self.REPOSITORIES)
+
+    def _expect_h31_reads(self, describe, batch):
         self.raw.add_client_error('describe_images', describe[1], 'x', describe[0], expected_params={
             'registryId': ACCOUNT, 'repositoryName': ABSENT, 'imageIds': [{'imageTag': 'stable'}]}) \
             if describe[0] != 200 else self.raw.add_response('describe_images', {'imageDetails': []}, {
@@ -115,6 +127,124 @@ class K04Tests(StubberCase):
         self.expect((403, 'AccessDeniedException'), (400, 'RepositoryNotFoundException'))
         self.run.k04()
         self.assertEqual((self.result('K-04'), self.verdict('H-31')), (rc.INCONCLUSIVO, rc.INCONCLUSIVA))
+
+    # TE-2: DescribeRepositories of the absent name, the last step of the case
+
+    def te2_note(self):
+        return next(note for note in self.run.cases['K-04'].notes if note.startswith('TE-2'))
+
+    def test_te2_a_signed_400_repository_not_found_counts_and_names_only_the_absent_repository(self):
+        self.expect((400, 'RepositoryNotFoundException'), (400, 'RepositoryNotFoundException'))
+        self.run.k04()
+        self.assertEqual(self.result('K-04'), rc.CONFORME)
+        self.assertIn("(400, 'RepositoryNotFoundException')", self.te2_note())
+        step = self.run.cases['K-04'].steps[-1]
+        self.assertEqual(step['step'], 'DescribeRepositories on the absent name (TE-2)')
+        self.assertEqual([call['operation'] for call in step['calls']], ['DescribeRepositories'])
+        self.assertEqual(step['calls'][0]['request']['repositoryNames'], [ABSENT])
+
+    def test_te2_a_403_leaves_the_case_inconclusive_and_h31_untouched(self):
+        self.expect((400, 'RepositoryNotFoundException'), (400, 'RepositoryNotFoundException'),
+                    repositories=(403, 'AccessDeniedException'))
+        self.run.k04()
+        self.assertEqual((self.result('K-04'), self.verdict('H-31')), (rc.INCONCLUSIVO, rc.CONFIRMADA))
+        self.assertIn('did not conclude', self.te2_note())
+
+    def test_te2_another_400_does_not_count_either(self):
+        for code in ('InvalidParameterException', 'ValidationException', 'ImageNotFoundException'):
+            with self.subTest(code=code):
+                self.setUp()
+                self.expect((400, 'RepositoryNotFoundException'), (400, 'RepositoryNotFoundException'),
+                            repositories=(400, code))
+                self.run.k04()
+                self.assertEqual(self.result('K-04'), rc.INCONCLUSIVO)
+
+    def test_te2_a_repository_in_the_answer_means_the_absent_name_exists(self):
+        self.expect((400, 'RepositoryNotFoundException'), (400, 'RepositoryNotFoundException'),
+                    repositories=(200, None))
+        self.run.k04()
+        self.assertEqual(self.result('K-04'), rc.DIVERGENTE)
+        self.assertIn('the name exists', self.te2_note())
+
+    def test_te2_does_not_hide_a_divergence_of_the_two_h31_reads(self):
+        self.expect((400, 'ImageNotFoundException'), (400, 'RepositoryNotFoundException'),
+                    repositories=(403, 'AccessDeniedException'))
+        self.run.k04()
+        self.assertEqual((self.result('K-04'), self.verdict('H-31')), (rc.DIVERGENTE, rc.REFUTADA))
+
+
+class LayerCheckTests(StubberCase):
+    """TE-1w: BatchCheckLayerAvailability of one layer of A, sent and confirmed by this run."""
+    LAYER = A.blobs[0].digest
+
+    def setUp(self):
+        super().setUp()
+        self.run.layers.append(self.LAYER)
+        self.request = {'registryId': ACCOUNT, 'repositoryName': REPOSITORY, 'layerDigests': [self.LAYER]}
+        self.case = self.run.cases['K-05']
+
+    def answer(self, layers, failures=()):
+        self.raw.add_response('batch_check_layer_availability', {'layers': list(layers), 'failures': list(failures)},
+                              self.request)
+
+    def available(self, digest=None, availability='AVAILABLE'):
+        return {'layerDigest': digest or self.LAYER, 'layerAvailability': availability}
+
+    def test_a_200_with_the_layer_available_and_no_failure_counts(self):
+        self.answer([self.available()])
+        result, note = self.run.layer_check(self.case, A)
+        self.assertEqual(result, rc.CONFORME)
+        self.assertIn('AVAILABLE', note)
+        step = self.case.steps[-1]
+        self.assertEqual(step['step'], 'BatchCheckLayerAvailability of a layer of A (TE-1w)')
+        self.assertEqual(step['calls'][0]['request']['repositoryName'], REPOSITORY)
+        self.assertEqual(step['calls'][0]['request']['layerDigests'], [self.LAYER])
+
+    def test_a_layer_reported_any_other_way_diverges(self):
+        for label, layers, failures in (
+                ('unavailable', [self.available(availability='UNAVAILABLE')], []),
+                ('archived', [self.available(availability='ARCHIVED')], []),
+                ('another digest', [self.available(digest='sha256:' + 'e' * 64)], []),
+                ('two entries', [self.available(), self.available()], []),
+                ('no entry', [], []),
+                ('a failure', [self.available()], [{'layerDigest': self.LAYER, 'failureCode': 'MissingLayerDigest'}])):
+            with self.subTest(label=label):
+                self.setUp()
+                self.answer(layers, failures)
+                self.assertEqual(self.run.layer_check(self.case, A)[0], rc.DIVERGENTE)
+
+    def test_an_answer_that_does_not_conclude_is_inconclusive(self):
+        self.raw.add_client_error('batch_check_layer_availability', 'AccessDeniedException', 'x', 403,
+                                  expected_params=self.request)
+        self.assertEqual(self.run.layer_check(self.case, A)[0], rc.INCONCLUSIVO)
+
+    def test_no_confirmed_layer_means_no_call_at_all(self):
+        self.run.layers.clear()
+        result, note = self.run.layer_check(self.case, A)
+        self.assertEqual(result, rc.INCONCLUSIVO)
+        self.assertIn('not made', note)
+        self.assertEqual(self.case.steps, [])
+
+    def test_the_check_names_a_layer_of_a_and_never_another_digest(self):
+        self.run.layers[:] = ['sha256:' + 'f' * 64]       # confirmed, but not one of A's layers
+        self.assertEqual(self.run.layer_check(self.case, A)[0], rc.INCONCLUSIVO)
+        self.assertEqual(self.case.steps, [])
+
+    def test_a_layer_the_repository_already_had_is_a_confirmed_layer(self):
+        self.run.layers.clear()
+        image = images.ConformanceImage('X', A.children[0], (), (A.blobs[0],))
+        self.raw.add_response('initiate_layer_upload', {'uploadId': '00000000-0000-0000-0000-000000000001',
+                                                        'partSize': 10485760},
+                              {'registryId': ACCOUNT, 'repositoryName': REPOSITORY})
+        blob = A.blobs[0]
+        self.raw.add_response('upload_layer_part', {'lastByteReceived': blob.size - 1},
+                              {'registryId': ACCOUNT, 'repositoryName': REPOSITORY,
+                               'uploadId': '00000000-0000-0000-0000-000000000001', 'partFirstByte': 0,
+                               'partLastByte': blob.size - 1, 'layerPartBlob': blob.data})
+        self.raw.add_client_error('complete_layer_upload', 'LayerAlreadyExistsException', 'x', 400)
+        self.raw.add_client_error('put_image', 'ServerException', 'x', 500)
+        self.run.upload(self.case, image, tag='ki10-w-X')
+        self.assertEqual(self.run.layers, [blob.digest])
 
 
 class K10Tests(StubberCase):

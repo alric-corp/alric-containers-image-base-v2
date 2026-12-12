@@ -31,8 +31,9 @@ Usage, from the root of a clean checkout (the workflow ``.github/workflows/ki10-
    for the probes. On both, before any send, ``Boundary`` refuses every call outside CL-13 §11.1: another
    operation, ``registryId`` absent or of another account, a ``nextToken``, no repository name, any name
    but the conformance repository (and, for reads of the raw client, the absent name), a
-   ``DescribeRepositories`` without exactly one name, and a ``BatchDeleteImage`` of anything but a digest
-   this run owns. ``Recorder`` notes every call: parameters, sends, status, ``RetryAttempts`` and answer.
+   ``DescribeRepositories`` without exactly one name, a ``BatchDeleteImage`` of anything but a digest
+   this run owns and a ``BatchCheckLayerAvailability`` of anything but one layer digest this run sent to
+   the conformance repository. ``Recorder`` notes every call: parameters, sends, status, ``RetryAttempts`` and answer.
 5. **Pre-existence (NO_GO and exit 3).** Images have fixed bytes within the validated window. Confirm
    absence of each target digest, the four window tags and stable. Presence or an insufficient answer
    stops the run before writing. These reads do not establish authorship or mutual exclusion.
@@ -152,8 +153,10 @@ CASES = (
     ('K-01', 'identity; driver with RetryAttempts == 0 in every answer', ('H-01',)),
     ('K-02', 'check_destination of the conformance repository is True', ('DR-02', 'E-14')),
     ('K-03', 'read_stable before any stable is None', ('H-30',)),
-    ('K-04', 'DescribeImages and BatchGetImage on the absent name', ('H-31',)),
-    ('K-05', 'upload of A; BatchGetImage by digest with and without index types', ('H-05', 'H-32', 'BGI-05')),
+    ('K-04', 'DescribeImages and BatchGetImage on the absent name; DescribeRepositories of the absent name (TE-2)',
+     ('H-31',)),
+    ('K-05', 'upload of A; BatchGetImage by digest with and without index types; BatchCheckLayerAvailability '
+             'of a layer of A (TE-1w)', ('H-05', 'H-32', 'BGI-05')),
     ('K-06', 'write_stable(A); read_stable at once and at each spacing', ('H-07', 'E-20', 'PI-09')),
     ('K-07', 'write_stable(A) again, through ImageAlreadyExistsException', ('Q-R3', 'PI-05')),
     ('K-08', 'upload of B; write_stable(B); read_stable; the answer to imageIds=[stable]', ('H-13', 'DR-03', 'H-07')),
@@ -513,16 +516,18 @@ class BoundaryRefused(Exception):
 READS = frozenset({'DescribeImages', 'BatchGetImage', 'DescribeRepositories'})
 DRIVER_OPERATIONS = frozenset({'DescribeImages', 'BatchGetImage', 'PutImage', 'DescribeRepositories'})
 RAW_OPERATIONS = frozenset({'DescribeImages', 'BatchGetImage', 'DescribeRepositories', 'PutImage',
-                            'InitiateLayerUpload', 'UploadLayerPart', 'CompleteLayerUpload', 'BatchDeleteImage'})
+                            'InitiateLayerUpload', 'UploadLayerPart', 'CompleteLayerUpload', 'BatchDeleteImage',
+                            'BatchCheckLayerAvailability'})
 
 
 class Boundary:
     """The ``before-parameter-build`` check of one client: every form of every call (KI-11 review, F2)."""
 
     def __init__(self, *, service: str, account: str, operations: frozenset, reads: frozenset,
-                 writes: frozenset, owned: Callable[[], frozenset]):
+                 writes: frozenset, owned: Callable[[], frozenset],
+                 layers: Callable[[], frozenset] = lambda: frozenset()):
         self.service, self.account, self.operations = service, account, operations
-        self.reads, self.writes, self.owned = reads, writes, owned
+        self.reads, self.writes, self.owned, self.layers = reads, writes, owned, layers
         self.refused = []
 
     def problems(self, operation: str, params: dict) -> list:
@@ -552,6 +557,14 @@ class Boundary:
                 problems.append('the call has no repository name')
             elif name not in allowed:
                 problems.append('the repository is outside CL-13 §11.1')
+        if operation == 'BatchCheckLayerAvailability':
+            # not in READS: the repository is checked against ``writes`` (the conformance repository only,
+            # never the absent name), and the digest must be a layer this run sent and confirmed (TE-1w)
+            digests = params.get('layerDigests')
+            if not isinstance(digests, list) or len(digests) != 1:
+                problems.append('BatchCheckLayerAvailability needs exactly one layer digest')
+            elif digests[0] not in self.layers():
+                problems.append('BatchCheckLayerAvailability of a layer this run did not send')
         if operation == 'BatchDeleteImage':
             ids = params.get('imageIds')
             owned = self.owned()
@@ -973,6 +986,7 @@ class Run:
         self.identity = {'checks': [], 'result': None}
         self.preexistence = {'checks': [], 'result': None}
         self.owned: list = []          # confirmed test writes under the Owner's external exclusivity premise
+        self.layers: list = []         # layer digests this run sent and the repository confirmed (TE-1w)
         self.residues: list = []       # possible residues: writes without a conclusive answer
         self.write_attempts: list = []
         self.wrote = False
@@ -990,7 +1004,8 @@ class Run:
     def _instrument(self, client, label, operations, reads, writes):
         service = client.meta.service_model.service_name
         boundary = Boundary(service=service, account=self.config.account, operations=operations, reads=reads,
-                            writes=writes, owned=lambda: frozenset(self.owned))
+                            writes=writes, owned=lambda: frozenset(self.owned),
+                            layers=lambda: frozenset(self.layers))
         recorder = Recorder(label, self.now, self.monotonic)
         instrument(client, label=label, boundary=boundary, recorder=recorder)
         self.boundaries[label], self.recorders[label] = boundary, recorder
@@ -1191,10 +1206,12 @@ class Run:
                                  lambda: self._raw('complete_layer_upload', uploadId=upload_id,
                                                    layerDigests=[blob.digest]))
             if ok == 'error' and error_pair(done) == (400, 'LayerAlreadyExistsException'):
+                self.layers.append(blob.digest)
                 continue  # the layer is already in the repository; layers are never deleted by the API
             if ok != 'ok' or done.get('layerDigest') != blob.digest:
                 case.notes.append(f'the layer {blob.digest} was not confirmed')
                 return False
+            self.layers.append(blob.digest)
         for child in image.children:
             if not self.put_manifest(case, child, tag=None):
                 return False
@@ -1324,14 +1341,33 @@ class Run:
             ok, answer = self.step(case, label, lambda: getattr(self.raw, method)(
                 registryId=self.config.account, repositoryName=absent, **params))
             pairs.append((200, None) if ok == 'ok' else error_pair(answer))
+        notes = []
         if all(pair == (400, 'RepositoryNotFoundException') for pair in pairs):
             self.classify('H-31', CONFIRMADA, f'{pairs}')
-            return self.end(case, CONFORME)
-        if any(pair[1] == 'ImageNotFoundException' or pair[0] == 200 for pair in pairs):
+            result = CONFORME
+        elif any(pair[1] == 'ImageNotFoundException' or pair[0] == 200 for pair in pairs):
             self.classify('H-31', REFUTADA, f'{pairs}')
-            return self.end(case, DIVERGENTE, f'answers {pairs}')
-        self.classify('H-31', INCONCLUSIVA, f'{pairs}')
-        self.end(case, INCONCLUSIVO, f'answers {pairs}')
+            result, notes = DIVERGENTE, [f'answers {pairs}']
+        else:
+            self.classify('H-31', INCONCLUSIVA, f'{pairs}')
+            result, notes = INCONCLUSIVO, [f'answers {pairs}']
+        # TE-2: the registry-level read of the absent name. Only a signed 400 RepositoryNotFoundException
+        # counts; a 403 or another answer that does not conclude leaves the case INCONCLUSIVO; an answer
+        # that names a repository means the absent name exists. H-31 is decided by the two reads above.
+        ok, answer = self.step(case, 'DescribeRepositories on the absent name (TE-2)',
+                               lambda: self.raw.describe_repositories(registryId=self.config.account,
+                                                                      repositoryNames=[absent]))
+        pair = (200, None) if ok == 'ok' else error_pair(answer)
+        if pair == (400, 'RepositoryNotFoundException'):
+            notes.append(f'TE-2: DescribeRepositories of the absent name answered {pair}')
+        elif ok == 'ok':
+            result = DIVERGENTE
+            notes.append('TE-2: DescribeRepositories of the absent name answered a repository: the name exists')
+        else:
+            if result == CONFORME:
+                result = INCONCLUSIVO
+            notes.append(f'TE-2: DescribeRepositories of the absent name did not conclude: {pair}')
+        self.end(case, result, *notes)
 
     def k05(self):
         case = self.begin('K-05')
@@ -1373,7 +1409,30 @@ class Run:
                               {'acceptedMediaTypes': list(DOCUMENTED_MEDIA_TYPES)})):
             self.step(case, label, lambda: self._raw('batch_get_image', imageIds=[{'imageDigest': image.digest}],
                                                      **extra))
-        self.end(case, verdict)
+        layer_result, layer_note = self.layer_check(case, image)
+        if verdict == CONFORME and layer_result != CONFORME:
+            verdict = layer_result
+        self.end(case, verdict, layer_note)
+
+    def layer_check(self, case: CaseRecord, image: test_images.ConformanceImage) -> tuple:
+        """TE-1w: BatchCheckLayerAvailability of one layer of A that this run sent and the repository
+        confirmed, in the conformance repository, before the cleanup. Counts only a 200 that reports exactly
+        that digest AVAILABLE and no failure. A 200 that reports it another way is DIVERGENTE; an error, a
+        refusal or no confirmed layer does not conclude."""
+        digest = next((blob.digest for blob in image.blobs if blob.digest in self.layers), None)
+        if digest is None:
+            return INCONCLUSIVO, 'TE-1w: no layer of A was confirmed, the check was not made'
+        ok, answer = self.step(case, 'BatchCheckLayerAvailability of a layer of A (TE-1w)',
+                               lambda: self.raw.batch_check_layer_availability(
+                                   registryId=self.config.account, repositoryName=self.config.repository,
+                                   layerDigests=[digest]))
+        if ok != 'ok':
+            return INCONCLUSIVO, f'TE-1w: the check did not conclude: {error_pair(answer)}'
+        layers, failures = answer.get('layers'), answer.get('failures')
+        if not failures and isinstance(layers, list) and len(layers) == 1 and isinstance(layers[0], dict) \
+                and layers[0].get('layerDigest') == digest and layers[0].get('layerAvailability') == 'AVAILABLE':
+            return CONFORME, 'TE-1w: the layer is reported AVAILABLE, no failure'
+        return DIVERGENTE, 'TE-1w: the answer is not exactly the layer AVAILABLE with no failure'
 
     def read_series(self, case: CaseRecord, expected: str, old: Optional[str]) -> tuple:
         """The immediate read and READS_PER_STEP reads at each spacing; (fresh, stale, unconcluded)."""

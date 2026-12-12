@@ -740,6 +740,22 @@ def _batch_check_layers() -> list:
                            verdict=expect_returned(o, ok, "AVAILABLE/ARCHIVED reported per blob"))
     out.append(Scenario("SC-M44", ("M-44",), "D; absent is H-18; malformed is H-26 / AWS-BCLA",
                          "layers reported AVAILABLE or ARCHIVED, scoped to one repository", run_m44))
+
+    def run_te3(b):  # one layer the repository holds, by digest, in its own repository (E-5, TE-3)
+        _mk(b)
+        available = images._blob("avail")
+        b.seed_blobs(ACCOUNT, REGION, REPO, available)
+        o = b.batch_check_layer_availability(ACCOUNT, REGION, repositoryName=REPO, layerDigests=[available])
+        reported = o.response.get("layers") if isinstance(o, Returned) else None
+        ok = isinstance(o, Returned) and not o.response.get("failures") and isinstance(reported, list) \
+            and len(reported) == 1 and reported[0].get("layerDigest") == available \
+            and reported[0].get("layerAvailability") == "AVAILABLE"
+        return Observation(o, f"layer {available} reported AVAILABLE, no failure: {ok}",
+                           verdict=expect_returned(o, ok, "the seeded layer is reported AVAILABLE, no failure"))
+    out.append(Scenario("SC-TE3", (), "D / AWS-BCLA; the pair ecr:BatchCheckLayerAvailability@TE-3 "
+                         "(CL-10 §4.10, E-5)",
+                         "a layer seeded in the scenario repository is reported AVAILABLE by its exact digest, "
+                         "with no failure", run_te3, xref="TE-3 (E-5)"))
     return out
 
 

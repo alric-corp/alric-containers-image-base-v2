@@ -47,12 +47,12 @@ class CatalogOverTheModelTests(Sweep):
         code, report, ecr = self.sweep()
         self.assertEqual(code, harness.EXIT_OK)
         classes = {row["id"]: row["class"] for row in report["scenarios"]}
-        self.assertEqual(len(classes), 73)
+        self.assertEqual(len(classes), 74)
         expected_not_executed = set(rb.PHASE1_NOT_EXECUTED) | SWITCHABLE
         self.assertEqual({i for i, k in classes.items() if k == "NOT_EXECUTED"}, expected_not_executed)
         self.assertEqual(len(expected_not_executed), 24)
         self.assertEqual({k for i, k in classes.items() if i not in expected_not_executed}, {"CONFORMS"})
-        self.assertEqual(report["counts"], {"CONFORMS": 49, "NOT_EXECUTED": 24})
+        self.assertEqual(report["counts"], {"CONFORMS": 50, "NOT_EXECUTED": 24})
 
     def test_every_request_is_in_the_matrix_under_the_prefix_with_the_configured_registry(self):
         _, report, ecr = self.sweep()
@@ -200,7 +200,7 @@ class VerdictTests(Sweep):
     def test_a_run_without_fail_with_not_executed_exits_0_and_counts_them_apart(self):
         code, report, _ = self.sweep()
         self.assertEqual(code, harness.EXIT_OK)
-        self.assertEqual(report["counts"], {"CONFORMS": 49, "NOT_EXECUTED": 24})
+        self.assertEqual(report["counts"], {"CONFORMS": 50, "NOT_EXECUTED": 24})
 
     def test_a_run_with_only_not_executed_exits_4_nothing_was_observed(self):
         rows, code = self.run_subset({"SC-M01", "SC-M03", "SC-H11", "SC-FAULT"})
@@ -355,6 +355,90 @@ class SelfCheckTests(unittest.TestCase):
         self.assertEqual(summary["model_cross_check"], "passed")
 
 
+class Te3PairTests(unittest.TestCase):
+    """E-5, ecr:BatchCheckLayerAvailability@TE-3: the pair counts only when the scenario repository answered a
+    200 that reports the seeded layer, by its exact digest, AVAILABLE and no failure. Anything else is a
+    divergence or does not conclude, never a conformance."""
+
+    def run_te3(self, ecr):
+        catalog = [sc for sc in scenarios.all_scenarios() if sc.id == "SC-TE3"]
+        preimages = rb.BlobPreimages()
+        with preimages.recording():
+            rows, failed = harness.run_real_catalog(catalog, ecr=ecr, config=support.config(),
+                                                    preimages=preimages, masker=rb.Masker(support.config()),
+                                                    sleep=lambda s: None, clock=lambda: 0.0, reread_delays=(0,))
+        self.assertEqual(len(rows), 1)
+        return rows[0], failed, harness.real_exit(rows, failed)
+
+    def answering(self, change):
+        ecr = support.ModelEcrClient()
+        original = ecr.batch_check_layer_availability
+
+        def changed(**params):
+            return change(original(**params), params)
+        ecr.batch_check_layer_availability = changed
+        return ecr
+
+    def test_the_seeded_layer_reported_available_counts_and_the_receipt_carries_the_answer(self):
+        ecr = support.ModelEcrClient()
+        row, failed, code = self.run_te3(ecr)
+        self.assertEqual((row["class"], failed, code), ("CONFORMS", False, harness.EXIT_OK))
+        self.assertEqual(row["verdict"]["status"], "PASS")
+        self.assertIn("reported AVAILABLE, no failure: True", row["note"])
+        self.assertIn("sha256:", row["note"])
+        calls = [call for call in row["calls"] if call["operation"] == "BatchCheckLayerAvailability"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0]["action"], calls[0]["outcome"], calls[0]["status"]),
+                         ("ecr:BatchCheckLayerAvailability", "Returned", 200))
+        self.assertEqual(row["requests"]["BatchCheckLayerAvailability"], 1)
+        self.assertEqual(row["covers"], [])
+        self.assertTrue(row["cleanup"]["complete"])
+
+    def test_the_check_goes_to_the_scenario_repository_for_exactly_one_digest_before_the_teardown(self):
+        ecr = support.ModelEcrClient()
+        self.run_te3(ecr)
+        names = [operation for operation, _ in ecr.calls]
+        index = names.index("batch_check_layer_availability")
+        _, params = ecr.calls[index]
+        self.assertEqual(set(params), {"registryId", "repositoryName", "layerDigests"})
+        self.assertEqual(params["registryId"], support.ACCOUNT)
+        self.assertTrue(params["repositoryName"].startswith(support.PREFIX + support.RUN_TOKEN + "-s"))
+        self.assertEqual(len(params["layerDigests"]), 1)
+        self.assertLess(names.index("complete_layer_upload"), index)        # after the layer is seeded
+        self.assertLess(index, names.index("delete_repository"))            # before the teardown
+        self.assertEqual(names.count("batch_check_layer_availability"), 1)
+
+    def test_a_layer_reported_any_other_way_diverges(self):
+        digest_other = "sha256:" + "0" * 64
+        for label, change in (
+                ("unavailable", lambda answer, p: dict(answer, layers=[dict(l, layerAvailability="UNAVAILABLE")
+                                                                        for l in answer["layers"]])),
+                ("archived", lambda answer, p: dict(answer, layers=[dict(l, layerAvailability="ARCHIVED")
+                                                                     for l in answer["layers"]])),
+                ("another digest", lambda answer, p: dict(answer, layers=[dict(l, layerDigest=digest_other)
+                                                                           for l in answer["layers"]])),
+                ("no layer", lambda answer, p: dict(answer, layers=[])),
+                ("a failure", lambda answer, p: dict(answer, failures=[
+                    {"layerDigest": p["layerDigests"][0], "failureCode": "MissingLayerDigest"}]))):
+            with self.subTest(answer=label):
+                row, failed, code = self.run_te3(self.answering(change))
+                self.assertEqual((row["class"], code), ("DIVERGES", harness.EXIT_DIVERGENCE))
+
+    def test_an_answer_that_does_not_conclude_is_never_a_conformance(self):
+        for status, name in ((403, "AccessDeniedException"), (400, "ThrottlingException")):
+            with self.subTest(code=name):
+                def refuse(answer, p, status=status, name=name):
+                    raise support.client_error(name, status, "BatchCheckLayerAvailability")
+                row, failed, code = self.run_te3(self.answering(refuse))
+                self.assertEqual((row["class"], code), ("INCONCLUSIVE", harness.EXIT_INCONCLUSIVE))
+
+    def test_the_scenario_is_part_of_the_real_catalog_and_declares_no_id_it_does_not_decide(self):
+        scenario = {sc.id: sc for sc in scenarios.all_scenarios()}["SC-TE3"]
+        self.assertEqual(scenario.covers, ())
+        self.assertNotIn("SC-TE3", rb.PHASE1_NOT_EXECUTED)
+        self.assertIsNone(scenario.hypothesis_field)
+
+
 class SelectionTests(unittest.TestCase):
     def run_module(self, *argv):
         code = ("import sys, runpy; sys.argv = ['harness'] + sys.argv[1:]\n"
@@ -374,7 +458,7 @@ class SelectionTests(unittest.TestCase):
     def test_the_model_path_is_unchanged_and_still_uses_the_model(self):
         result = self.run_module()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("scenarios          : 73 (switchable hypotheses: 11)", result.stdout)
+        self.assertIn("scenarios          : 74 (switchable hypotheses: 11)", result.stdout)
         self.assertIn("not executed       : 0", result.stdout)
         self.assertIn("hosted.ecr_model_conformance.model_backend", result.stdout)
 
