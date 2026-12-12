@@ -378,7 +378,7 @@ class TokenContractTests(unittest.TestCase):
         expected = {'promote-dev.yml': 6, 'release-register-dev.yml': 3, 'inspect-dev.yml': 3,
                     'approve-policy-dev.yml': 3,
                     'health-collect-dev.yml': 3, 'independent-read-dev.yml': 1, 'cycle-observe-dev.yml': 1,
-                    'consumer-smoke-dev.yml': 2, 'aws-readonly-proof.yml': 1,
+                    'consumer-smoke-dev.yml': 2, 'aws-readonly-proof.yml': 1, 'verifier-conformance-dev.yml': 3,
                     'ki08-s3-conformance.yml': 1, 'ki10-ecr-conformance.yml': 1, 'ki11-ecr-model-conformance.yml': 1}
         self.assertLessEqual(set(expected), {name for name, _ in _all_workflows()})
         for name, text in _all_workflows():
@@ -498,7 +498,7 @@ class PythonVersionTests(unittest.TestCase):
                    'ki08-s3-conformance.yml',
                    'ki10-ecr-conformance.yml', 'ki11-ecr-model-conformance.yml', 'promote-dev.yml',
                    'promote-hom.yml', 'recover-hom.yml', 'release-register-dev.yml', 'resumo-diario.yml',
-                   'self-healing-detection-dev.yml', 'sign-dev.yml')
+                   'self-healing-detection-dev.yml', 'sign-dev.yml', 'verifier-conformance-dev.yml')
     # One setup-python per job that needs Python. The build workflow has two since #123: its build
     # job installs the pinned CLI to read the catalog, and its publish job already had one.
     # consumer-smoke-dev (#210) has two too: the job of each platform and the job of the summary; three since #55,

@@ -81,7 +81,7 @@ STATED = ('factory-v2-destination-DEV',
           ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-policy-dev'),
           ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance', 'mechanical-update',
            'mechanical-update-open'),
-          ('inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev'),
+          ('inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'verifier-conformance-dev'),
           ('aws-readonly-proof', 'consumer-smoke-dev'))
 
 
@@ -267,7 +267,7 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.assertEqual(sorted(writers), sorted(inside + outside + readers + outside_readers + installed))
         jobs = {job for jobs in writers.values() for job in jobs}
         expected = {'promote-dev', 'register-release', 'sign', 'publish', 'approve-policy-dev', 'conformance',
-                    'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke',
+                    'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'verifier-conformance-dev', 'smoke',
                     'verify', 'readonly-proof', 'merge', 'open'}
         if installed:
             expected.update({'approve', 'copy', 'recover', 'read-back'})
@@ -420,7 +420,7 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.assertEqual(self.problems(), ['synthetic-reader: listed in §10.6, but no workflow of that name obtains '
                                            'the token', 'consumer-smoke-dev: obtains the token, but is not listed in §10.6'])
         self.contract = CONTRACT.read_text(encoding='utf-8').replace(
-            '`independent-read-dev` e `cycle-observe-dev`.', '`independent-read-dev`, `cycle-observe-dev` e '
+            '`cycle-observe-dev` e `verifier-conformance-dev`.', '`cycle-observe-dev`, `verifier-conformance-dev` e '
             '`consumer-smoke-dev`.', 1).replace('`consumer-smoke-dev`. **Fora**', '`synthetic-reader`. **Fora**', 1)
         self.assertIn(listed, self.contract)
         self.assertEqual(self.problems(), ['synthetic-reader: listed in §10.6, but no workflow of that name obtains '

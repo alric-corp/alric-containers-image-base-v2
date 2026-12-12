@@ -145,7 +145,7 @@ BASE_OUTSIDE_DRIVERS = (
 )
 # A4, the debt added after 79872ae2: (path, modules, integration that brought it). Measured on MEASURED_ON.
 # Each file reads a driver or the composition root directly instead of the composition the package gives it;
-# the way out is F7. 11 files, 35 pairs.
+# the way out is F7. 12 files, 36 pairs.
 _SMOKE_ROOT = 'composition drivers drivers.ecr drivers.policy_files drivers.s3 drivers.sts'
 _DEV_CHAIN = 'drivers drivers.ecr drivers.s3 drivers.sts'
 ADDED_OUTSIDE_DRIVERS = (
@@ -163,6 +163,7 @@ ADDED_OUTSIDE_DRIVERS = (
     ('pipeline/scripts/consumer_verify_dev.py', _DEV_CHAIN, '#376 (consumer verify mode)'),
     ('pipeline/scripts/promote_hom.py', 'composition drivers.clock drivers.policy_files', '#254 (HOM promotion)'),
     ('pipeline/scripts/self_healing_detection_inputs.py', 'drivers.verifier_tools', '#340 (hosted detector, #215)'),
+    ('pipeline/scripts/verifier_conformance_entry.py', 'composition', '#35 (M3-11 conformance entry)'),
 )
 OUTSIDE_DRIVERS = frozenset(
     (path, f'{PACKAGE}.{module}') for path, modules_, *_ in BASE_OUTSIDE_DRIVERS + ADDED_OUTSIDE_DRIVERS
