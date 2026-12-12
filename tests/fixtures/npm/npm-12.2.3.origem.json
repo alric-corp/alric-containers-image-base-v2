@@ -1,0 +1,7 @@
+{
+  "source_url": "https://registry.npmjs.org/npm/12.2.3",
+  "retrieved_at": "2026-12-11T13:40:12Z",
+  "bytes": 67623,
+  "sha256": "b267955978bb2c89fbb02168cc4bfe1854684879e357f4651d5812a4f12bf4d3",
+  "note": "Resposta do registro publico do npm para a versao 12.2.3, guardada sem edicao. O teste confere o SHA-256 antes de ler engines.node."
+}
