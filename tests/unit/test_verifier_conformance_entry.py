@@ -38,6 +38,8 @@ DEV_TOML = ROOT / 'tests' / 'fixtures' / 'config' / 'dev.toml'
 ACCOUNT, BUCKET = '712107929769', '712107929769-distroless-v2-records-dev'
 OP = 'op-promote-r900-a1'
 SHA = 'c' * 40
+DIGEST = 'sha256:' + '0' * 64
+KEY = 'v2/DEV/releases/1-2/r900-a1.json'
 
 
 def load(name):
@@ -82,9 +84,12 @@ class GuardCase(unittest.TestCase):
         botocore.session.Session.create_client = self.original
         self.base._INSTALLED = self.installed
 
-    def guard(self, allowed=None, repositories=('image-base-go1-26',), bucket=BUCKET):
-        return self.entry.install_guard(self.entry.COMPOSITION_READS if allowed is None else allowed,
-                                        account=ACCOUNT, repositories=repositories, bucket=bucket)
+    def guard(self, allowed=None, repositories=('image-base-go1-26',), bucket=BUCKET, digests=(DIGEST,), key=KEY):
+        guard = self.entry.install_guard(self.entry.COMPOSITION_READS if allowed is None else allowed,
+                                         account=ACCOUNT, repositories=repositories, bucket=bucket, digests=digests)
+        if key is not None:
+            guard.allow_release_record(key)
+        return guard
 
     def refused(self, call):
         with self.assertRaises(self.base.WriteRefused):
@@ -97,34 +102,61 @@ class TestReads(GuardCase):
         self.guard()
         ecr, s3 = self.offline.client('ecr'), self.offline.client('s3')
         for call in (lambda: ecr.batch_get_image(registryId=ACCOUNT, repositoryName='image-base-go1-26',
-                                                 imageIds=[{'imageDigest': 'sha256:' + '0' * 64}]),
-                     lambda: ecr.describe_repositories(registryId=ACCOUNT, repositoryNames=['image-base-go1-26']),
-                     lambda: s3.get_object(Bucket=BUCKET, Key='k')):
+                                                 imageIds=[{'imageDigest': DIGEST}]),
+                     lambda: s3.get_object(Bucket=BUCKET, Key=KEY)):
             with self.assertRaises(ConnectionError):
                 call()
-        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(len(self.sent), 2)
 
     def test_another_registry_repository_or_bucket_is_refused_before_it_is_sent(self):
         self.guard()
         ecr, s3 = self.offline.client('ecr'), self.offline.client('s3')
-        digest = [{'imageDigest': 'sha256:' + '0' * 64}]
-        self.refused(lambda: ecr.batch_get_image(registryId='999999999999', repositoryName='image-base-go1-26',
-                                                 imageIds=digest))
-        self.refused(lambda: ecr.batch_get_image(registryId=ACCOUNT, repositoryName='image-base-other', imageIds=digest))
-        self.refused(lambda: ecr.describe_repositories(registryId=ACCOUNT,
-                                                       repositoryNames=['image-base-go1-26', 'elsewhere']))
-        self.refused(lambda: ecr.describe_images(repositoryName='image-base-go1-26'))   # no registry at all
-        self.refused(lambda: s3.get_object(Bucket='another-bucket', Key='k'))
+        ids = [{'imageDigest': DIGEST}]
+        self.refused(lambda: ecr.batch_get_image(registryId='999999999999', repositoryName='image-base-go1-26', imageIds=ids))
+        self.refused(lambda: ecr.batch_get_image(registryId=ACCOUNT, repositoryName='image-base-other', imageIds=ids))
+        self.refused(lambda: ecr.batch_get_image(imageIds=ids, repositoryName='image-base-go1-26'))   # no registry at all
+        self.refused(lambda: s3.get_object(Bucket='another-bucket', Key=KEY))
         self.assertEqual(sorted(self.base.installed().refused)[:1], [('ecr', 'BatchGetImage')])
 
-    def test_the_prefetch_list_has_no_s3_and_no_describe(self):
-        self.guard(self.entry.PREFETCH_READS, bucket=None)
+    def test_the_s3_read_is_the_one_record_of_the_release_and_nothing_else(self):
+        self.guard()
+        s3 = self.offline.client('s3')
+        self.refused(lambda: s3.get_object(Bucket=BUCKET, Key='v2/DEV/states/go1-26.json'))          # a state of another thing
+        self.refused(lambda: s3.get_object(Bucket=BUCKET, Key='v2/DEV/releases/1-2/r901-a1.json'))   # another release
+        self.refused(lambda: s3.get_object(Bucket=BUCKET, Key=KEY, VersionId='v1'))                  # a version
+        self.refused(lambda: s3.list_object_versions(Bucket=BUCKET, Prefix=''))                      # a listing with no prefix
+        self.refused(lambda: s3.list_object_versions(Bucket=BUCKET, Prefix='v2/DEV/releases/'))      # not on the list at all
+
+    def test_no_s3_read_is_accepted_until_the_record_key_is_set(self):
+        self.guard(key=None)
+        self.refused(lambda: self.offline.client('s3').get_object(Bucket=BUCKET, Key=KEY))
+
+    def test_an_image_is_read_by_the_digest_of_the_dispatch_never_by_tag_or_another_digest(self):
+        self.guard()
+        ecr = self.offline.client('ecr')
+        repo = dict(registryId=ACCOUNT, repositoryName='image-base-go1-26')
+        self.refused(lambda: ecr.batch_get_image(imageIds=[{'imageTag': 'stable'}], **repo))
+        self.refused(lambda: ecr.batch_get_image(imageIds=[{'imageDigest': DIGEST, 'imageTag': 'stable'}], **repo))
+        self.refused(lambda: ecr.batch_get_image(imageIds=[{'imageDigest': 'sha256:' + '5' * 64}], **repo))
+        self.refused(lambda: ecr.batch_get_image(imageIds=[{'imageDigest': 'sha256:abc'}], **repo))
+        self.refused(lambda: ecr.describe_images(**repo))
+        self.refused(lambda: ecr.describe_repositories(registryId=ACCOUNT, repositoryNames=['image-base-go1-26']))
+
+    def test_the_prefetch_walks_down_by_digest_but_never_by_tag_and_has_no_s3(self):
+        self.guard(self.entry.PREFETCH_READS, bucket=None, digests=None, key=None)
         s3, ecr = self.offline.client('s3'), self.offline.client('ecr')
-        self.refused(lambda: s3.get_object(Bucket=BUCKET, Key='k'))
-        self.refused(lambda: ecr.describe_images(registryId=ACCOUNT, repositoryName='image-base-go1-26'))
-        with self.assertRaises(ConnectionError):
-            ecr.get_download_url_for_layer(registryId=ACCOUNT, repositoryName='image-base-go1-26',
-                                           layerDigest='sha256:' + '1' * 64)
+        repo = dict(registryId=ACCOUNT, repositoryName='image-base-go1-26')
+        self.refused(lambda: s3.get_object(Bucket=BUCKET, Key=KEY))
+        self.refused(lambda: ecr.describe_images(**repo))
+        self.refused(lambda: ecr.batch_get_image(imageIds=[{'imageTag': 'latest'}], **repo))
+        self.refused(lambda: ecr.get_download_url_for_layer(layerDigest='latest', **repo))
+        self.refused(lambda: ecr.list_image_referrers(subjectId={'imageDigest': 'sha256:zz'}, **repo))
+        for call in (lambda: ecr.batch_get_image(imageIds=[{'imageDigest': 'sha256:' + '7' * 64}], **repo),
+                     lambda: ecr.get_download_url_for_layer(layerDigest='sha256:' + '8' * 64, **repo),
+                     lambda: ecr.list_image_referrers(subjectId={'imageDigest': 'sha256:' + '9' * 64}, **repo)):
+            with self.assertRaises(ConnectionError):
+                call()
+        self.assertEqual(len(self.sent), 3)
 
     def test_a_second_installation_is_refused(self):
         self.guard()
@@ -140,9 +172,9 @@ class TestNoWrites(GuardCase):
             for service, operations in table.items():
                 for operation in operations:
                     self.assertTrue(operation.startswith(allowed), (service, operation))
-        self.assertEqual(self.entry.COMPOSITION_READS['s3'], self.base.READ_OPERATIONS['s3'])
+        self.assertEqual(self.entry.COMPOSITION_READS['s3'], {'GetObject'})
         self.assertEqual(self.entry.COMPOSITION_READS['sts'], self.base.READ_OPERATIONS['sts'])
-        self.assertEqual(self.entry.COMPOSITION_READS['ecr'], self.base.READ_OPERATIONS['ecr'] | {'BatchGetImage'})
+        self.assertEqual(self.entry.COMPOSITION_READS['ecr'], {'BatchGetImage'})
         self.assertEqual(self.entry.PREFETCH_READS['ecr'],
                          {'BatchGetImage', 'GetDownloadUrlForLayer', 'ListImageReferrers'})
 
@@ -164,6 +196,24 @@ class TestNoWrites(GuardCase):
         self.assertEqual((code, out.exists(), self.sent), (2, False, []))
 
 
+class FakeGuard:
+    """What the steps ask of a guard, without botocore: the lists seen and the one key opened."""
+
+    def __init__(self):
+        self.seen, self.refused, self.keys = [], [], []
+
+    def allow_release_record(self, key):
+        self.keys.append(key)
+
+
+def good_evidence():
+    return {'cause': None, 'cosign': {'executed': 'v3.1.3', 'pinned': 'v3.1.3', 'source': 'RUNNING_TOOL'},
+            'trivy': {'executed': '0.76.2', 'pinned': '0.76.2', 'source': 'RUNNING_TOOL'},
+            'vulnerability_db': {'digest': 'sha256:' + 'd' * 64, 'downloaded_at': 't', 'source': 'RUNNING_TOOL',
+                                 'updated_at': 't', 'version': '2'},
+            'scan': {'classes': {}, 'secrets': 0, 'severities': {}}}
+
+
 class World:
     """The stand-in composition of one DEV plan, and the arguments of one step."""
 
@@ -176,6 +226,8 @@ class World:
         self.registered = SimpleNamespace(release=self.release)
         self.verified, self.gate_status = [], {}
         self.after = None
+        self.evidence = good_evidence
+        self.channel = 'PROVIDED'
         self.config_sha256_seen = None
         self.producers = (self.release.ref.producer,) * producer_count
         self.refuse_identity = False
@@ -200,7 +252,7 @@ class World:
             log.plan = plan
 
         def report():
-            return {'channel': 'PROVIDED', 'calls': log.calls}
+            return {'channel': world.channel, 'calls': log.calls}
 
         log.deliver_plan, log.report = deliver_plan, report
 
@@ -214,6 +266,7 @@ class World:
                                          'a failure' if world.gate_status.get((image.artifact, gate)) else '')
                               for gate in (Gate.TRUST, Gate.SCAN))
                 log.calls.append({'image': {'artifact': image.artifact, 'digest': image.digest}, 'result': 'x',
+                                  'evidence': world.evidence(),
                                   'gates': [{'gate': g.gate.value, 'status': g.status.value} for g in gates]})
                 if world.after is not None:
                     world.after()
@@ -238,7 +291,7 @@ class World:
         return self.composed()
 
     def run(self, step, out=None, ready=None, **override):
-        guard_installer = override.pop('guard_installer', lambda *a, **k: SimpleNamespace(seen=[], refused=[]))
+        guard_installer = override.pop('guard_installer', lambda *a, **k: FakeGuard())
         argv = self.args(step, **override)
         if step == 'ready':
             argv += ['--out', str(out)]
@@ -290,6 +343,17 @@ class TestBinding(Steps):
         code = self.world.run('ready', out=out, **override)
         self.assertEqual((code, out.exists()), (2, False), self.world.stderr)
 
+    def test_the_only_key_opened_is_the_canonical_record_of_the_release(self):
+        guards = []
+
+        def installer(*args, **kwargs):
+            guards.append(FakeGuard())
+            return guards[-1]
+        self.assertEqual(self.world.run('ready', out=self.dir / 'k.json', guard_installer=installer), 0)
+        ref = self.world.release.ref
+        self.assertEqual(guards[0].keys, [f'v2/DEV/releases/{ref.producer.repository_id}-{ref.producer.owner_id}/'
+                                          f'{ref.release_id}.json'])
+
     def test_a_different_digest_is_refused(self):
         name = sorted(self.world.digests)[0]
         swapped = dict(self.world.digests, **{name: 'sha256:' + 'f' * 64})
@@ -329,7 +393,7 @@ class TestBinding(Steps):
         def installer(allowed, **kwargs):
             order.append('guard')
             seen.append((allowed, kwargs))
-            return SimpleNamespace(seen=[], refused=[])
+            return FakeGuard()
         compose = self.world.compose
         self.world.compose = lambda invocation: order.append('compose') or compose(invocation)
         ready = self.dir / 'g-ready.json'
@@ -339,7 +403,10 @@ class TestBinding(Steps):
         for allowed, kwargs in seen:
             self.assertEqual(allowed, self.entry.COMPOSITION_READS)
             self.assertEqual((kwargs['account'], kwargs['bucket']), (ACCOUNT, BUCKET))
-            self.assertEqual(len(kwargs['repositories']), 24)
+        # ready reads no image; verify opens the member repositories and only the digests of the dispatch
+        self.assertEqual((set(seen[0][1]['repositories']), set(seen[0][1]['digests'])), (set(), set()))
+        self.assertEqual(set(seen[1][1]['repositories']), {f'image-base-{name}' for name in self.world.digests})
+        self.assertEqual(set(seen[1][1]['digests']), set(self.world.digests.values()))
 
     def test_a_malformed_input_is_refused_before_anything_is_composed(self):
         for override in ({'sha': 'HEAD'}, {'window': 'W'}, {'release': 'latest'}, {'op_id': 'op-plan-r1-a1'},
@@ -379,9 +446,58 @@ class TestVerdict(Steps):
         self.assertEqual((code, document['verdict'], document['record'], document['sha']),
                          (0, 'CONFORM', 'verifier-conformance-receipt', SHA))
         self.assertEqual(sorted(self.world.verified), sorted(self.world.digests))
-        self.assertTrue(all(member['gates'] == {'SCAN': 'PASSED', 'TRUST': 'PASSED'} for member in document['members']))
+        self.assertTrue(all(member['gates'] == {'SCAN': 'PASSED', 'TRUST': 'PASSED'} and member['evidence'] == 'OBSERVED'
+                            for member in document['members']))
         self.assertEqual({item['digest'] for item in document['members']}, set(self.world.digests.values()))
         self.assertEqual(self.world.invocation.writes, False)
+
+    def not_concluded(self, mutate):
+        """TRUST and SCAN stay PASSED on every member: only the evidence changes."""
+        mutate(self.world)
+        code, out = self.verify(self.ready())
+        document = json.loads(out.read_text())
+        self.assertEqual({tuple(member['gates'].values()) for member in document['members']}, {('PASSED', 'PASSED')})
+        self.assertEqual((code, document['verdict']), (3, 'NOT_CONCLUDED'), document['verdict'])
+        self.assertEqual({member['evidence'] for member in document['members']}, {'NOT_OBSERVED'})
+
+    def test_without_the_evidence_channel_the_receipt_is_never_conform(self):
+        self.not_concluded(lambda world: setattr(world, 'channel', 'NOT_PROVIDED'))
+
+    def test_without_the_evidence_of_the_call_the_receipt_is_never_conform(self):
+        self.not_concluded(lambda world: setattr(world, 'evidence', lambda: None))
+
+    def test_an_evidence_that_is_not_an_observation_is_never_conform(self):
+        def tweak(path, value):
+            def run(world):
+                def evidence():
+                    document = good_evidence()
+                    target = document
+                    for key in path[:-1]:
+                        target = target[key]
+                    target[path[-1]] = value
+                    return document
+                world.evidence = evidence
+            return run
+        for path, value in ((('cause',), 'INFRASTRUCTURE'), (('cosign', 'source'), 'NOT_DETERMINED'),
+                            (('cosign', 'executed'), None), (('trivy', 'executed'), '0.0.1'),
+                            (('trivy', 'source'), 'NOT_DETERMINED'), (('vulnerability_db', 'source'), 'NOT_DETERMINED'),
+                            (('vulnerability_db', 'version'), None), (('vulnerability_db', 'updated_at'), None),
+                            (('vulnerability_db', 'digest'), None), (('scan',), None)):
+            with self.subTest(path=path):
+                self.setUp()
+                self.not_concluded(tweak(path, value))
+
+    def test_the_evidence_of_one_member_does_not_cover_another(self):
+        seen = []
+
+        def evidence():
+            seen.append(1)
+            return good_evidence() if len(seen) > 1 else None   # only the first call lacks it
+        self.world.evidence = evidence
+        code, out = self.verify(self.ready())
+        members = json.loads(out.read_text())['members']
+        self.assertEqual((code, sorted(member['evidence'] for member in members)),
+                         (3, ['NOT_OBSERVED'] + ['OBSERVED'] * (len(members) - 1)))
 
     def test_a_failed_gate_is_not_conform(self):
         name = sorted(self.world.digests)[0]
@@ -470,7 +586,7 @@ class TestPrefetch(Steps):
 
         def installer(allowed, **kwargs):
             seen.update(allowed=allowed, **kwargs)
-            return SimpleNamespace(seen=[], refused=[])
+            return FakeGuard()
         ready = self.ready()
         code = self.world.run('prefetch', ready=ready, guard_installer=installer)
         self.assertEqual(code, 0, self.world.stderr)

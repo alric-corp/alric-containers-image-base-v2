@@ -20,13 +20,20 @@ read, the pre-fetch only reads, and the verifier only reads what it was given.
 
 What is allowed to reach AWS (requirements 2 and 3 of the admission #35/7646754674): the guard of this
 process, installed BEFORE any client exists, refuses every operation that is not in the closed list of the
-step, and refuses a read whose registry is not the account of the configuration, whose repository is not
-the nominal repository of an artifact of the catalog (``<prefix><artifact>``; only the members in the
-pre-fetch) or whose bucket is not the one of the configuration. A write (S3 ``PutObject``, ECR ``PutImage``,
-anything else) is refused before it is signed or sent. The guard is the one of the health collection
-(health_collect_guard.py) with the nominal check added; it has its limits: a client created before
-``install()``, a child process, another SDK, code that removes the handler. The tools are children of this
-process: they get an environment rebuilt by the transport (never this one), so they hold no credential.
+step, and refuses a read outside the dispatch: S3 only ``GetObject`` of the one key of the record of the
+dispatched release (opened by the step once it knows the release, never before); ECR only the nominal
+registry, only the repositories of the members, and ``BatchGetImage`` by the digests of the dispatch (``ready``
+reads no image). The pre-fetch keeps the walk down by digest from the index (manifests, blobs, referrers), and
+refuses a tag, a malformed digest and any S3 read. A write (S3 ``PutObject``, ECR ``PutImage``, anything else)
+is refused before it is signed or sent. The guard is the one of the health collection (health_collect_guard.py)
+with the nominal check added; it has its limits: a client created before ``install()``, a child process,
+another SDK, code that removes the handler. The tools are children of this process: they get an environment
+rebuilt by the transport (never this one), so they hold no credential.
+
+A member is CONFORM only with TRUST and SCAN PASSED on its digest AND the evidence of the verification observed for
+the call that gave them (CL-14 section 5.3: cosign and Trivy read from the running tool at their pin, the
+vulnerability database identified, the scan counts present, no cause of indeterminacy, and the evidence channel
+provided). A positive gate without that observation ends NOT_CONCLUDED (exit 3), never CONFORM.
 
 Exit status: 0 every member passed TRUST and SCAN (conform); 1 a gate failed (not conform); 2 the
 invocation, the configuration, the identity or the binding is refused, nothing was read of the registry
@@ -62,11 +69,12 @@ RELEASE = re.compile(r'r[1-9][0-9]*-a[1-9][0-9]*')
 OPERATION = re.compile(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*')
 GATES = ('SCAN', 'TRUST')
 
-# The closed lists of reads, by step. ``ready`` and ``verify`` read exactly what the composition of a plan reads
-# (measured by tests/contracts/test_health_collect_guard.py) plus nothing; ``prefetch`` reads the registry only.
+# The closed lists of reads, by step. ``prefetch`` reads the registry only.
+# ``ready`` and ``verify`` read ONE record (the Release registered under the dispatched identifier) and, in ``verify``, the
+# index of each member by its expected digest. Nothing else of the plan is read here (no listing, no state, no registry check).
 COMPOSITION_READS = {
-    's3': frozenset({'GetObject', 'ListObjectVersions', 'GetBucketVersioning', 'GetBucketPolicy'}),
-    'ecr': frozenset({'DescribeImages', 'BatchGetImage', 'DescribeRepositories'}),
+    's3': frozenset({'GetObject'}),
+    'ecr': frozenset({'BatchGetImage'}),
     'sts': frozenset({'GetCallerIdentity', 'AssumeRoleWithWebIdentity'}),
 }
 PREFETCH_READS = {
@@ -80,16 +88,31 @@ class Refused(Exception):
 
 
 class NominalGuard(base.Guard):
-    """The guard of the health collection, plus: the registry, the repository and the bucket must be the nominal ones.
+    """The guard of the health collection, plus: only the nominal objects of the dispatch may be read.
 
     The check runs on ``before-parameter-build`` (the parameters as the caller gave them), and the default-deny of
     the operation runs on ``before-call`` as in the base guard. Both raise ``WriteRefused`` before anything is
-    signed or sent. A call whose repository or bucket cannot be read from its parameters is refused.
+    signed or sent. What is accepted:
+
+    - S3: ``GetObject`` of the one key set by ``allow_release_record`` (the record of the dispatched release), in the
+      nominal bucket, with no version: until the key is set, no S3 read is accepted;
+    - ECR: the nominal registry and one of ``repositories`` (the members of the release); ``BatchGetImage`` by digest
+      only (a tag, or a digest outside ``digests`` when it is given, is refused); with ``digests`` None, any well formed
+      digest is accepted, which is the path of the pre-fetch down the descendants of the index (manifests, blobs and
+      referrers are reached by digest from the index, never by tag);
+    - STS: not checked here (the web identity exchange).
+    A call whose parameters cannot be read is refused.
     """
 
-    def __init__(self, allowed, *, account, repositories, bucket=None):
+    def __init__(self, allowed, *, account, repositories, bucket=None, digests=None):
         super().__init__(allowed)
         self.account, self.repositories, self.bucket = account, frozenset(repositories), bucket
+        self.digests = None if digests is None else frozenset(digests)
+        self.record_key = None
+
+    def allow_release_record(self, key):
+        """Open the one S3 key that may be read: the record of the dispatched release."""
+        self.record_key = key
 
     def attach(self, client):
         super().attach(client)
@@ -101,6 +124,12 @@ class NominalGuard(base.Guard):
         self.refused.append((str(service), str(operation)))
         raise base.WriteRefused(f'{service} {operation} is refused: {why}')
 
+    def _digest(self, service, operation, value):
+        if not isinstance(value, str) or not DIGEST.fullmatch(value):
+            self._refuse(service, operation, 'the object is not addressed by a well formed digest')
+        if self.digests is not None and value not in self.digests:
+            self._refuse(service, operation, 'the digest is not one of the dispatch')
+
     def check_nominal(self, model=None, params=None, **_):
         service = getattr(getattr(model, 'service_model', None), 'service_name', None)
         operation = getattr(model, 'name', None)
@@ -111,12 +140,27 @@ class NominalGuard(base.Guard):
             names = params.get('repositoryNames') if 'repositoryNames' in params else [params.get('repositoryName')]
             if not isinstance(names, list) or not names or not all(name in self.repositories for name in names):
                 self._refuse(service, operation, 'the repository is not a nominal one')
+            if operation == 'BatchGetImage':
+                ids = params.get('imageIds')
+                if not isinstance(ids, list) or not ids or not all(
+                        isinstance(item, dict) and set(item) == {'imageDigest'} for item in ids):
+                    self._refuse(service, operation, 'the image is not addressed by digest alone')
+                for item in ids:
+                    self._digest(service, operation, item['imageDigest'])
+            elif operation == 'GetDownloadUrlForLayer':
+                self._digest(service, operation, params.get('layerDigest'))
+            elif operation == 'ListImageReferrers':
+                subject = params.get('subjectId')
+                self._digest(service, operation, subject.get('imageDigest') if isinstance(subject, dict) else None)
         elif service == 's3':
             if self.bucket is None or params.get('Bucket') != self.bucket:
                 self._refuse(service, operation, 'the bucket is not the nominal one')
+            if operation != 'GetObject' or self.record_key is None or params.get('Key') != self.record_key \
+                    or 'VersionId' in params:
+                self._refuse(service, operation, 'the object is not the record of the dispatched release')
 
 
-def install_guard(allowed, *, account, repositories, bucket=None):
+def install_guard(allowed, *, account, repositories, bucket=None, digests=None):
     """Install the nominal guard for the whole process, once, before any client exists."""
     if base.installed() is not None:
         raise RuntimeError('an AWS guard is already installed in this process')
@@ -124,7 +168,7 @@ def install_guard(allowed, *, account, repositories, bucket=None):
     original = getattr(botocore.session.Session, 'create_client', None)
     if not callable(original):
         raise RuntimeError('botocore.session.Session.create_client is missing; the guard cannot be installed')
-    guard = NominalGuard(allowed, account=account, repositories=repositories, bucket=bucket)
+    guard = NominalGuard(allowed, account=account, repositories=repositories, bucket=bucket, digests=digests)
 
     def create_client(self, *args, **kwargs):
         return guard.attach(original(self, *args, **kwargs))
@@ -180,7 +224,7 @@ def compose_dev(args, compose, invocation_class, command):
     return composed
 
 
-def registered_release(composed, release_text, units, digests, source_sha):
+def registered_release(composed, release_text, units, digests, source_sha, guard, base_prefix):
     """The Release registered under ``release_text``, bound to the inputs: source, units and every digest, exactly."""
     from distroless_factory.lifecycle.identity import IdentityError, ReleaseId, ReleaseRef
     ports = composed.ports
@@ -191,6 +235,10 @@ def registered_release(composed, release_text, units, digests, source_sha):
         ref = ReleaseRef(producers[0], ReleaseId.parse(release_text))
     except IdentityError:
         raise Refused('the release is not an identifier') from None
+    # The only S3 read of the entry: the record of this release, by its canonical key, and nothing else.
+    from distroless_factory.adapters.s3_releases import _record_key
+    from distroless_factory.lifecycle.model import Environment
+    guard.allow_release_record(base_prefix + _record_key(Environment.DEV, 'releases', ref))
     record = ports.releases.release_record(ref)
     if record is None:
         raise Refused('no Release is registered for this identifier')
@@ -247,11 +295,11 @@ def step_ready(args, *, compose, guard_installer=install_guard):
     configuration, digest = configuration_of(args.config)
     if digest != args.config_sha256:
         raise Refused('the configuration is not the one of the dispatch')
-    guard_installer(COMPOSITION_READS, account=configuration.account,
-                    repositories=catalog_repositories(configuration.registry.repository_prefix),
-                    bucket=configuration.records.bucket)
+    guard = guard_installer(COMPOSITION_READS, account=configuration.account, repositories=(),
+                            bucket=configuration.records.bucket, digests=())
     composed = compose_dev(args, compose, Invocation, Command)
-    registered_release(composed, args.release, units, digests, args.source_sha)
+    registered_release(composed, args.release, units, digests, args.source_sha, guard,
+                       configuration.records.base_prefix)
     write_new(args.out, common_document(READY, args, digests))
     sys.stdout.write(f'ready: release {args.release} bound to {len(digests)} member digest(s)\n')
     return CONFORM
@@ -276,6 +324,7 @@ def step_prefetch(args, *, prefetch_main=None, guard_installer=install_guard):
     if digest != args.config_sha256:
         raise Refused('the configuration is not the one of the dispatch')
     prefix = configuration.registry.repository_prefix
+    # No S3 at all; the ECR reads are by digest only, down from the index (the digests of the descendants are not known yet).
     guard_installer(PREFETCH_READS, account=configuration.account,
                     repositories={prefix + artifact for artifact in digests})
     if prefetch_main is None:
@@ -291,22 +340,55 @@ def step_prefetch(args, *, prefetch_main=None, guard_installer=install_guard):
     return CONFORM
 
 
+def observed(evidence):
+    """True when one call's evidence shows the guarantees of the verification were OBSERVED (CL-14 section 5.3).
+
+    The evidence is the document of the call (``VerifierCallLog.report``): no cause of indeterminacy, cosign and Trivy
+    read from the running tool at their pin, the vulnerability database identified (version, update instant and digest),
+    and the scan counts present. Anything absent, null or different is not an observation.
+    """
+    if not isinstance(evidence, dict) or evidence.get('cause') is not None:
+        return False
+    for name in ('cosign', 'trivy'):
+        tool = evidence.get(name)
+        if not isinstance(tool, dict) or tool.get('source') != 'RUNNING_TOOL' or tool.get('executed') is None \
+                or tool.get('executed') != tool.get('pinned'):
+            return False
+    database = evidence.get('vulnerability_db')
+    if not isinstance(database, dict) or database.get('source') != 'RUNNING_TOOL' \
+            or any(database.get(key) is None for key in ('version', 'updated_at', 'digest')):
+        return False
+    return isinstance(evidence.get('scan'), dict)
+
+
 def judge(release, report):
-    """(verdict, members) of the verifier calls: every member needs TRUST and SCAN PASSED on its exact digest."""
+    """(verdict, members) of the verifier calls.
+
+    A member is conform only with TRUST and SCAN PASSED on its exact digest AND the evidence of the call that gave
+    them observed, bound to that member by the digest of the call's image. A positive gate without the observation is
+    not concluded (never conform), and so is a report whose evidence channel was not provided.
+    """
     calls = report.get('calls') or []
-    found = {}
+    channel = report.get('channel') == 'PROVIDED'
+    found, proof = {}, {}
     for call in calls:
         image = call.get('image') or {}
+        key = (image.get('artifact'), image.get('digest'))
+        proof[key] = proof.get(key, True) and channel and observed(call.get('evidence'))
         for item in call.get('gates') or []:
-            found[(image.get('artifact'), image.get('digest'), item['gate'])] = item['status']
+            found[key + (item['gate'],)] = item['status']
     members, verdict = [], CONFORM
     for image in release.images:
         gates = {gate: found.get((image.artifact, image.digest, gate)) for gate in GATES}
-        members.append({'artifact': image.artifact, 'digest': image.digest, 'gates': gates})
+        seen = proof.get((image.artifact, image.digest), False)
+        members.append({'artifact': image.artifact, 'digest': image.digest, 'gates': gates,
+                        'evidence': 'OBSERVED' if seen else 'NOT_OBSERVED'})
         if any(status is None for status in gates.values()):
             verdict = max(verdict, NOT_CONCLUDED)
         elif any(status != 'PASSED' for status in gates.values()):
             verdict = max(verdict, NOT_CONFORM)
+        elif not seen:
+            verdict = max(verdict, NOT_CONCLUDED)
     return verdict, members
 
 
@@ -320,11 +402,13 @@ def step_verify(args, *, compose, guard_installer=install_guard):
     configuration, digest = configuration_of(args.config)
     if digest != args.config_sha256:
         raise Refused('the configuration is not the one of the dispatch')
+    prefix = configuration.registry.repository_prefix
     guard = guard_installer(COMPOSITION_READS, account=configuration.account,
-                            repositories=catalog_repositories(configuration.registry.repository_prefix),
-                            bucket=configuration.records.bucket)
+                            repositories={prefix + artifact for artifact in digests},
+                            bucket=configuration.records.bucket, digests=set(digests.values()))
     composed = compose_dev(args, compose, Invocation, Command)
-    release = registered_release(composed, args.release, units, digests, args.source_sha)
+    release = registered_release(composed, args.release, units, digests, args.source_sha, guard,
+                                 configuration.records.base_prefix)
     # CL-09 section 9.9, item 4: the log accepts only the images of the plan it was given.
     composed.verifier_log.deliver_plan(SimpleNamespace(op_id=OperationId.parse(args.op_id), release=release))
     ended = None
