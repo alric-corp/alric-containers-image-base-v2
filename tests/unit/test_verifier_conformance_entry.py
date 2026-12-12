@@ -351,8 +351,18 @@ class TestBinding(Steps):
             return guards[-1]
         self.assertEqual(self.world.run('ready', out=self.dir / 'k.json', guard_installer=installer), 0)
         ref = self.world.release.ref
-        self.assertEqual(guards[0].keys, [f'v2/DEV/releases/{ref.producer.repository_id}-{ref.producer.owner_id}/'
-                                          f'{ref.release_id}.json'])
+        # the key the REAL adapter asks its transport for, read from a transport that records it
+        asked = []
+
+        class Transport:
+            def get(self, key):
+                asked.append(key)
+                raise StorageError(404, 'NoSuchKey', 'absent')
+        from distroless_factory.adapters.s3_releases import S3ReleaseRecords
+        from distroless_factory.drivers.s3 import StorageError
+        from distroless_factory.lifecycle.model import Environment
+        S3ReleaseRecords(Transport(), Environment.DEV).release_record(ref)
+        self.assertEqual(guards[0].keys, asked)
 
     def test_a_different_digest_is_refused(self):
         name = sorted(self.world.digests)[0]

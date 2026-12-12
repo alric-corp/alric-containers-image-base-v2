@@ -236,9 +236,10 @@ def registered_release(composed, release_text, units, digests, source_sha, guard
     except IdentityError:
         raise Refused('the release is not an identifier') from None
     # The only S3 read of the entry: the record of this release, by its canonical key, and nothing else.
-    from distroless_factory.adapters.s3_releases import _record_key
-    from distroless_factory.lifecycle.model import Environment
-    guard.allow_release_record(base_prefix + _record_key(Environment.DEV, 'releases', ref))
+    # The canonical layout of the adapter (v2/<ENV>/releases/<repository_id>-<owner_id>/<release_id>.json); a test reads the
+    # key the real adapter asks the transport for and compares it with this one.
+    producer = ref.producer
+    guard.allow_release_record(f'{base_prefix}v2/DEV/releases/{producer.repository_id}-{producer.owner_id}/{ref.release_id}.json')
     record = ports.releases.release_record(ref)
     if record is None:
         raise Refused('no Release is registered for this identifier')
