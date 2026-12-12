@@ -263,6 +263,35 @@ class InterleavingTest(unittest.TestCase):
                 action(lease)
 
 
+class PortSemanticsTest(unittest.TestCase):
+    """B-3: the port separates refusal before any effect from detection after a stored effect."""
+
+    def test_persisted_then_fenced_is_not_a_refusal(self):
+        error = ls.PersistedThenFenced('destination-dev', 'key', 1, 2)
+        self.assertNotIsInstance(error, ls.StaleToken)
+        self.assertNotIsInstance(error, ls.LeaseError)
+        self.assertEqual((error.destination, error.key, error.token, error.fence_token),
+                         ('destination-dev', 'key', 1, 2))
+
+    def test_double_refuses_before_writing_and_never_stores_a_stale_effect(self):
+        _, manager, destination = make()
+        old = manager.acquire('destination-dev', 'a')
+        ls.fenced_write(destination, ls.Lease('destination-dev', 'b', 2, 0), 'key', 'new')
+        before = list(destination.writes)
+        with self.assertRaises(ls.StaleToken):
+            ls.fenced_write(destination, old, 'key', 'late')
+        self.assertEqual(destination.writes, before)
+        self.assertFalse(destination.stale_effect('destination-dev', 'key'))
+
+    def test_a_port_that_cannot_inspect_says_so(self):
+        with self.assertRaises(NotImplementedError):
+            UnfencedDestination().stale_effect('destination-dev', 'key')
+
+    def test_module_text_promises_detection_not_atomic_exclusion(self):
+        self.assertNotIn('atomically with the write', ls.FencedDestination.__doc__)
+        self.assertIn('DETECTION', ls.FencedDestination.__doc__)
+
+
 class StoreDoubleTest(unittest.TestCase):
     def test_conditional_writes_are_conditional(self):
         store = ls.InMemoryLeaseStore()
