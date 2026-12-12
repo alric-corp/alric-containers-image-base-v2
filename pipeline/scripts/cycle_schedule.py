@@ -451,6 +451,10 @@ class Deadline:
             raise DeadlineExceeded('the clock deadline of the evaluation was reached')
         return min(cap, left)
 
+    def left(self):
+        """The seconds that remain until the deadline (negative once it passed)."""
+        return self.end - self._clock()
+
 
 def bounded(call, seconds):
     """``call()`` with a TOTAL time limit: its result or its own exception, or ``ReadTimeout`` when it is still running after
@@ -1668,7 +1672,8 @@ class Evaluation:
 
     def __init__(self, *, sha, context, params, units, reader, fetcher, ask, workflows, root, now, origins=None,
                  origins_sha256=None, input_error=None, local=None, deadline=None, external=None, clock=None, verifiers=None,
-                 admission=None):
+                 admission=None, sleep=None):
+        self.sleep = sleep               # the wait of the rereads of a count gap (#179): ``time.sleep`` when None; a test puts its own
         self.sha, self.context, self.params, self.requested = sha, context, params, units
         # A scheduled run: the admission its step uploaded ({artifact_id, artifact_sha256, reads}), verified before the catalog.
         self.admission = admission
@@ -1743,7 +1748,8 @@ class Evaluation:
             return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': type(error).__name__}
         if runner.CYCLE_WORKFLOW_PATH not in paths:
             return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': 'the cycle workflow is not among the workflows read'}
-        state = runner.read_active_destination(self.reader, self.repository, paths)
+        state = runner.read_active_destination(self.reader, self.repository, paths, gap_waits=self._gap_waits(),
+                                               sleep=self.sleep, before_wait=self._before_gap_wait)
         if state['state'] == 'UNKNOWN':
             return {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ', 'reason': state['reason'],
                     'readings': state['readings']}
@@ -1754,6 +1760,25 @@ class Evaluation:
         if len(state['readings']) > 1:
             gate['readings'] = state['readings']
         return gate
+
+    def _gap_waits(self):
+        """The waits of the runner (#179) that this evaluation can afford: together they take at most half of what is left of the clock
+        deadline, so the gates after this one still have time and a short deadline never ends in a wait. Each reread is counted in the
+        budget of requests by the reader. shortcut: the half is a fixed share, tune it when a hosted case shows how long the gap lasts."""
+        if self.deadline is None:
+            return runner.DESTINATION_GAP_WAITS
+        share, kept, total = self.deadline.left() / 2, [], 0
+        for wait in runner.DESTINATION_GAP_WAITS:
+            total += wait
+            if total > share:
+                break
+            kept.append(wait)
+        return tuple(kept)
+
+    def _before_gap_wait(self):
+        """No wait is started past the deadline: ``DeadlineExceeded`` is the HOLD ``EVALUATION_DEADLINE``, never a release."""
+        if self.deadline is not None:
+            self.deadline.allowance(0)
 
     def _busy(self, active):
         """A run is alive in the destination group: the units that would start are DEFERRED, unless a run is older than the
@@ -2853,7 +2878,7 @@ def _baseline_warnings(verdict, params):
               + ', '.join(f"{item['unit']} {item['baseline_age_days']}d, {item['expires_in_days']}d left" for item in evidence_aging), flush=True)
 
 
-def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time, source=None, verifiers=None):
+def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time, source=None, verifiers=None, sleep=None):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(prog='cycle_schedule.py', description=__doc__.split('\n')[0])
     commands = parser.add_subparsers(dest='command', required=True)
@@ -2926,7 +2951,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
             fetcher=DeadlineFetcher(fetcher if fetcher is not None else runner.HttpFetcher(), deadline),
             ask=deadline_ask(ask if ask is not None else catalog_unit.ask_cli(arguments.cli), deadline),
             workflows=arguments.workflows, root=arguments.root, now=now, origins=origins,
-            origins_sha256=origins_sha256, input_error=input_error, deadline=deadline)
+            origins_sha256=origins_sha256, input_error=input_error, deadline=deadline, sleep=sleep)
         record = evaluation.run()
     except Exception as error:
         traceback.print_exc()

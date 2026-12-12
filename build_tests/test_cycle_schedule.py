@@ -415,8 +415,21 @@ def links_major(package):
     return schedule.links.major_of(package)
 
 
+class Naps(list):
+    """The wait of the rereads of a count gap (#179), injected: it records each wait and, given a clock, moves it. No test sleeps."""
+
+    def __init__(self, clock=None):
+        super().__init__()
+        self.clock = clock
+
+    def __call__(self, seconds):
+        self.append(seconds)
+        if self.clock is not None:
+            self.clock[0] += seconds
+
+
 def evaluation(sim, units=('python3-13',), sha=HEAD, params=None, origins='real', now=NOW, local=None, workflows=WORKFLOWS,
-               limit=100000, ask_=ask, input_error=None, origins_sha256=None, source='fake'):
+               limit=100000, ask_=ask, input_error=None, origins_sha256=None, source='fake', sleep=None):
     """An evaluation as the workflow runs it: with the approved origins of the repository, unless ``origins`` says otherwise
     (``{}`` is no declaration at all)."""
     if isinstance(origins, str):
@@ -430,7 +443,7 @@ def evaluation(sim, units=('python3-13',), sha=HEAD, params=None, origins='real'
                              ask=ask_, workflows=workflows, root=ROOT, now=now, origins=origins,
                              local=repository_local() if local is None else local,
                              origins_sha256=origins_sha256, input_error=input_error, external=external,
-                             clock=lambda: now, verifiers={'verify': Source.verify})
+                             clock=lambda: now, verifiers={'verify': Source.verify}, sleep=Naps() if sleep is None else sleep)
     ev.source = source
     return ev
 
@@ -439,6 +452,7 @@ def main_with_source(*args, **kwargs):
     """``schedule.main`` with the simulated official sources (the second source reads them for every unit that has a baseline)."""
     kwargs.setdefault('source', Source())
     kwargs.setdefault('verifiers', {'verify': Source.verify})
+    kwargs.setdefault('sleep', Naps())
     def isolated(root):
         return real_reader() if Path(root).resolve() == ROOT else ORIGINAL_READER(root)     # the baseline evidence file of the repository is empty here
     with unittest.mock.patch.object(schedule.facts, '_reader', isolated):
@@ -1481,14 +1495,131 @@ class GateTests(unittest.TestCase):
                 sim.get = get
                 record = evaluate(sim, sha=NEW)
                 gate = record['gates']['active_runs']
-                self.assertEqual(pages, [1, 1])
-                self.assertEqual([r['state'] for r in gate['readings']], ['UNKNOWN', 'FREE' if recover else 'UNKNOWN'])
-                first = gate['readings'][0]['listings'][0]
-                self.assertEqual((first['status'], first['page'], first['http'], first['total_count'], first['rows']),
-                                 ('in_progress', 1, 200, 1, 0))
+                # the immediate reread, then one scan after each wait of the runner (#179): five scans of a gap that stays
+                self.assertEqual(pages, [1, 1] if recover else [1] * 5)
+                self.assertEqual([r['state'] for r in gate['readings']],
+                                 ['UNKNOWN', 'FREE'] if recover else ['UNKNOWN'] * 5)
+                for reading in gate['readings'][:1 if recover else 5]:   # every reading is in the artifact, with its listing
+                    first = reading['listings'][0]
+                    self.assertEqual((first['status'], first['page'], first['http'], first['total_count'], first['rows']),
+                                     ('in_progress', 1, 200, 1, 0))
                 self.assertEqual(gate['code'], None if recover else 'ACTIVE_RUNS_NOT_READ')
                 self.assertEqual(unit_of(record)['decision'], 'ELIGIBLE' if recover else 'HOLD')
                 self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+
+    def gap(self, closes_at=None):
+        """A simulation whose listing of ``in_progress`` counts a run no page returns (total 1, no row, as the slot of 04:17Z of
+        11/12 did) until the scan number ``closes_at`` (1 is the first scan); ``None``: it never closes. Returns it and the scans."""
+        sim = self.eligible()
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        original, scans = sim.get, []
+
+        def get(path, query):
+            if path == f'/repos/{R}/actions/runs' and query.get('status') == 'in_progress' and query['page'] == 1:
+                scans.append(1)
+                if closes_at is None or len(scans) < closes_at:
+                    return 200, {'total_count': 1, 'workflow_runs': []}
+            return original(path, query)
+        sim.get = get
+        return sim, scans
+
+    def test_a_gap_that_stays_waits_the_runners_waits_and_holds_with_every_reading(self):
+        sim, scans = self.gap()
+        naps = Naps()
+        record = evaluate(sim, sha=NEW, sleep=naps)
+        gate = record['gates']['active_runs']
+        self.assertEqual(list(naps), list(runner.DESTINATION_GAP_WAITS))
+        self.assertEqual(len(scans), 5)
+        self.assertEqual((gate['state'], gate['code']), ('HOLD', 'ACTIVE_RUNS_NOT_READ'))
+        self.assertEqual(len(gate['readings']), 5)
+        self.assertEqual(unit_of(record)['decision'], 'HOLD')
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+
+    def test_a_gap_that_closes_on_a_later_scan_is_ok_whichever_scan_it_is(self):
+        for closes_at in (2, 3, 4, 5):
+            with self.subTest(closes_at=closes_at):
+                sim, scans = self.gap(closes_at)
+                naps = Naps()
+                record = evaluate(sim, sha=NEW, sleep=naps)
+                gate = record['gates']['active_runs']
+                self.assertEqual(list(naps), list(runner.DESTINATION_GAP_WAITS[:closes_at - 2]))
+                self.assertEqual(len(scans), closes_at)
+                self.assertEqual((gate['state'], gate['code']), ('OK', None))
+                self.assertEqual([r['state'] for r in gate['readings']], ['UNKNOWN'] * (closes_at - 1) + ['FREE'])
+                self.assertEqual(unit_of(record)['decision'], 'ELIGIBLE')
+
+    def test_no_incoherent_reading_releases_the_destination(self):
+        for body in ({'total_count': 1, 'workflow_runs': []}, {'total_count': 2, 'workflow_runs': [{'id': 5}]},
+                     {'total_count': 3, 'workflow_runs': []}):
+            with self.subTest(body=body):
+                sim = self.eligible()
+                sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+                original = sim.get
+
+                def get(path, query, original=original, body=body):
+                    if path == f'/repos/{R}/actions/runs' and query.get('status') == 'in_progress':
+                        return 200, body
+                    return original(path, query)
+                sim.get = get
+                record = evaluate(sim, sha=NEW, sleep=Naps())
+                self.assertEqual(record['gates']['active_runs']['code'], 'ACTIVE_RUNS_NOT_READ')
+                self.assertNotEqual(unit_of(record)['decision'], 'ELIGIBLE')
+                self.assertTrue(all(r['state'] == 'UNKNOWN' for r in record['gates']['active_runs']['readings']))
+
+    def test_the_waits_stay_inside_the_clock_deadline_and_never_release_the_destination(self):
+        clock = [float(NOW)]
+        sim, scans = self.gap()
+        naps = Naps(clock)
+        ev = evaluation(sim, sha=NEW, sleep=naps)
+        ev.deadline = schedule.Deadline(lambda: clock[0], 60)
+        record = ev.run()
+        gate = record['gates']['active_runs']
+        # half of the 60 s are for the waits: 5 + 15 fit, 30 does not. The deadline is not reached and nothing is released.
+        self.assertEqual(list(naps), [5, 15])
+        self.assertFalse(ev.deadline.hit)
+        self.assertNotIn('deadline', record['gates'])
+        self.assertEqual((gate['state'], gate['code']), ('HOLD', 'ACTIVE_RUNS_NOT_READ'))
+        self.assertEqual(unit_of(record)['decision'], 'HOLD')
+
+    def test_a_wait_that_ran_past_the_deadline_stops_the_rereads_as_the_deadline_hold(self):
+        clock = [float(NOW)]
+        sim, scans = self.gap()
+        naps = Naps(clock)
+
+        def long_nap(seconds):   # the wait took far longer than asked
+            naps(seconds)
+            clock[0] += 1000
+        ev = evaluation(sim, sha=NEW, sleep=long_nap)
+        ev.deadline = schedule.Deadline(lambda: clock[0], 600)
+        record = ev.run()
+        self.assertEqual(list(naps), [5])
+        self.assertEqual(len(scans), 3)
+        self.assertTrue(ev.deadline.hit)
+        self.assertEqual(record['gates']['deadline']['code'], 'EVALUATION_DEADLINE')
+        self.assertNotEqual(unit_of(record)['decision'], 'ELIGIBLE')
+
+    def test_the_rereads_of_the_waits_are_counted_in_the_budget_of_requests(self):
+        sim, scans = self.gap()
+        ev = evaluation(sim, sha=NEW, params={'max_requests': 3}, sleep=Naps())
+        gate = ev.active_runs()
+        self.assertTrue(ev.reader.exceeded)
+        self.assertLessEqual(ev.reader.made, 3)
+        self.assertEqual((gate['code'], gate['reason']), ('ACTIVE_RUNS_NOT_READ', 'BudgetExceeded'))
+
+    def test_a_listing_that_stays_incomplete_over_pages_is_still_a_hold_without_waits(self):
+        sim = self.eligible()
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        original = sim.get
+
+        def get(path, query):
+            if path == f'/repos/{R}/actions/runs' and query.get('status') == 'in_progress':
+                return 500, None
+            return original(path, query)
+        sim.get = get
+        naps = Naps()
+        record = evaluate(sim, sha=NEW, sleep=naps)
+        self.assertEqual(list(naps), [])
+        self.assertEqual(record['gates']['active_runs']['code'], 'ACTIVE_RUNS_NOT_READ')
 
     def test_the_full_reread_shares_the_evaluators_remaining_request_budget(self):
         sim = self.eligible()
