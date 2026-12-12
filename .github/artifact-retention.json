@@ -41,6 +41,7 @@
     {"workflow": "cycle-observe-dev.yml", "name_prefix": "factory-v2-dev-cycle-observe-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "health-collect-dev.yml", "name_prefix": "factory-v2-dev-health-collect-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "independent-read-dev.yml", "name_prefix": "factory-v2-dev-independent-read-reports-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "verifier-conformance-dev.yml", "name_prefix": "factory-v2-dev-verifier-conformance-receipt-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "inspect-dev.yml", "name_prefix": "factory-v2-dev-inspect-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "ki08-s3-conformance.yml", "name_prefix": "factory-v2-ki08-s3-conformance-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "ki10-ecr-conformance.yml", "name_prefix": "factory-v2-ki10-ecr-conformance-r", "retention_days": 90, "basis": "RD-09"},

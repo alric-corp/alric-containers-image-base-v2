@@ -73,6 +73,8 @@ PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeli
                    'tests/contracts/test_node_release_no_rollback.py',
                    'tests/contracts/test_apko_pair_closed_model.py',
                    'tests/contracts/test_npm_faixa_d_f.py',
+                   'tests/unit/test_verifier_conformance_entry.py',
+                   'tests/contracts/test_verifier_conformance_workflow.py',
                    'pipeline/s3-records-foundation-dev.json', 'pipeline/distroless/runtime.yaml', 'pipeline/distroless/image-base.yaml',
                    'setup.py', 'pyproject.toml',
                    'setup.cfg', 'MANIFEST.in')

@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Protected entry of the verifier conformance (M3-11, #35): TRUST and SCAN of the real verifier, read only.
+
+verifier-conformance-dev.yml runs this script in three steps, each in its own process and each with its
+own web-identity session of the existing DEV role. Nothing here writes: the plan of the window is only
+read, the pre-fetch only reads, and the verifier only reads what it was given.
+
+``ready``    composes DEV as a plan does (identity preflight, configuration, policies), reads the registered
+             Release by its identifier and binds it to the inputs of the dispatch: the SHA of the code, the
+             digest of the configuration, the release, its source commit, its units and the exact digest of
+             every member. Any difference refuses with exit 2 before anything is fetched. It writes the
+             digests to pre-fetch (``ready.json``).
+``prefetch`` fetches the layout of each member BY DIGEST (pipeline/scripts/prefetch_candidate.py, unchanged)
+             into the directory the composition reads. This is the only process that talks to the registry
+             with the credential for the layers. It runs outside the processes of the tools.
+``verify``   composes DEV again, binds the Release to ``ready.json`` and to the inputs once more, and gives
+             every member image to the real verifier (``ToolsArtifactVerifier``: cosign and Trivy, in the
+             no-network namespace of the composition, with the environment the transport rebuilds). The
+             verdict is the receipt of the window: ``receipt.json``.
+
+What is allowed to reach AWS (requirements 2 and 3 of the admission #35/7646754674): the guard of this
+process, installed BEFORE any client exists, refuses every operation that is not in the closed list of the
+step, and refuses a read whose registry is not the account of the configuration, whose repository is not
+the nominal repository of an artifact of the catalog (``<prefix><artifact>``; only the members in the
+pre-fetch) or whose bucket is not the one of the configuration. A write (S3 ``PutObject``, ECR ``PutImage``,
+anything else) is refused before it is signed or sent. The guard is the one of the health collection
+(health_collect_guard.py) with the nominal check added; it has its limits: a client created before
+``install()``, a child process, another SDK, code that removes the handler. The tools are children of this
+process: they get an environment rebuilt by the transport (never this one), so they hold no credential.
+
+Exit status: 0 every member passed TRUST and SCAN (conform); 1 a gate failed (not conform); 2 the
+invocation, the configuration, the identity or the binding is refused, nothing was read of the registry
+beyond that; 3 not concluded (a verifier call was Indeterminate, or the gates did not cover every
+member); 70 a defect. A report names no account, role, bucket, ARN or URL.
+
+Not covered: the real services (the offline stand-ins of the tests are never evidence of them), the proofs
+E-1 to E-6 of the contract (the workflow records the isolation of the network before ``verify`` and the
+receipt carries the verifier evidence of each call), and the role's own policy, which can write.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import traceback
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # python -I does not put the script's folder first
+import health_collect_guard as base  # noqa: E402
+
+READY, RECEIPT = 'verifier-conformance-ready', 'verifier-conformance-receipt'
+SCHEMA = 1
+CONFORM, NOT_CONFORM, REFUSED, NOT_CONCLUDED, DEFECT = 0, 1, 2, 3, 70
+SHA = re.compile(r'[0-9a-f]{40}')
+SHA256 = re.compile(r'[0-9a-f]{64}')
+DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+ARTIFACT = re.compile(r'[a-z0-9][a-z0-9-]*')
+WINDOW = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
+RELEASE = re.compile(r'r[1-9][0-9]*-a[1-9][0-9]*')
+OPERATION = re.compile(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*')
+GATES = ('SCAN', 'TRUST')
+
+# The closed lists of reads, by step. ``ready`` and ``verify`` read exactly what the composition of a plan reads
+# (measured by tests/contracts/test_health_collect_guard.py) plus nothing; ``prefetch`` reads the registry only.
+COMPOSITION_READS = {
+    's3': frozenset({'GetObject', 'ListObjectVersions', 'GetBucketVersioning', 'GetBucketPolicy'}),
+    'ecr': frozenset({'DescribeImages', 'BatchGetImage', 'DescribeRepositories'}),
+    'sts': frozenset({'GetCallerIdentity', 'AssumeRoleWithWebIdentity'}),
+}
+PREFETCH_READS = {
+    'ecr': frozenset({'BatchGetImage', 'GetDownloadUrlForLayer', 'ListImageReferrers'}),
+    'sts': frozenset({'GetCallerIdentity', 'AssumeRoleWithWebIdentity'}),
+}
+
+
+class Refused(Exception):
+    """The invocation or a binding is refused; the text is closed and names no value."""
+
+
+class NominalGuard(base.Guard):
+    """The guard of the health collection, plus: the registry, the repository and the bucket must be the nominal ones.
+
+    The check runs on ``before-parameter-build`` (the parameters as the caller gave them), and the default-deny of
+    the operation runs on ``before-call`` as in the base guard. Both raise ``WriteRefused`` before anything is
+    signed or sent. A call whose repository or bucket cannot be read from its parameters is refused.
+    """
+
+    def __init__(self, allowed, *, account, repositories, bucket=None):
+        super().__init__(allowed)
+        self.account, self.repositories, self.bucket = account, frozenset(repositories), bucket
+
+    def attach(self, client):
+        super().attach(client)
+        client.meta.events.register_first('before-parameter-build', self.check_nominal,
+                                          unique_id='verifier-conformance-nominal')
+        return client
+
+    def _refuse(self, service, operation, why):
+        self.refused.append((str(service), str(operation)))
+        raise base.WriteRefused(f'{service} {operation} is refused: {why}')
+
+    def check_nominal(self, model=None, params=None, **_):
+        service = getattr(getattr(model, 'service_model', None), 'service_name', None)
+        operation = getattr(model, 'name', None)
+        params = params if isinstance(params, dict) else {}
+        if service == 'ecr':
+            if params.get('registryId') != self.account:
+                self._refuse(service, operation, 'the registry is not the nominal one')
+            names = params.get('repositoryNames') if 'repositoryNames' in params else [params.get('repositoryName')]
+            if not isinstance(names, list) or not names or not all(name in self.repositories for name in names):
+                self._refuse(service, operation, 'the repository is not a nominal one')
+        elif service == 's3':
+            if self.bucket is None or params.get('Bucket') != self.bucket:
+                self._refuse(service, operation, 'the bucket is not the nominal one')
+
+
+def install_guard(allowed, *, account, repositories, bucket=None):
+    """Install the nominal guard for the whole process, once, before any client exists."""
+    if base.installed() is not None:
+        raise RuntimeError('an AWS guard is already installed in this process')
+    import botocore.session
+    original = getattr(botocore.session.Session, 'create_client', None)
+    if not callable(original):
+        raise RuntimeError('botocore.session.Session.create_client is missing; the guard cannot be installed')
+    guard = NominalGuard(allowed, account=account, repositories=repositories, bucket=bucket)
+
+    def create_client(self, *args, **kwargs):
+        return guard.attach(original(self, *args, **kwargs))
+
+    create_client.__wrapped__ = original
+    botocore.session.Session.create_client = create_client
+    base._INSTALLED = guard
+    return guard
+
+
+# --- the binding to the inputs of the dispatch ---------------------------------------------------------------
+
+def parse_digests(text):
+    """``artifact=sha256:<hex>`` pairs separated by single spaces, as a dict; anything else is refused."""
+    pairs = {}
+    for item in text.split(' '):
+        artifact, separator, digest = item.partition('=')
+        if not separator or not ARTIFACT.fullmatch(artifact) or not DIGEST.fullmatch(digest) or artifact in pairs:
+            raise Refused('the digests are not artifact=digest pairs, one per artifact')
+        pairs[artifact] = digest
+    return pairs
+
+
+def check_inputs(args):
+    """The inputs of the dispatch, checked in form before anything is composed."""
+    if not SHA.fullmatch(args.sha) or not SHA.fullmatch(args.source_sha):
+        raise Refused('a commit is not 40 lowercase hexadecimal digits')
+    if not SHA256.fullmatch(args.config_sha256):
+        raise Refused('the configuration digest is not 64 lowercase hexadecimal digits')
+    if not RELEASE.fullmatch(args.release) or not WINDOW.fullmatch(args.window):
+        raise Refused('the release or the window is not an identifier')
+    units = args.units.split(' ')
+    if not all(ARTIFACT.fullmatch(unit) for unit in units) or len(set(units)) != len(units):
+        raise Refused('the units are not unit ids, one per unit')
+    return units, parse_digests(args.digests)
+
+
+def compose_dev(args, compose, invocation_class, command):
+    """The DEV composition of a plan (reads only); a refusal of the configuration or of the identity is exit 2."""
+    from distroless_factory.composition import ConfigurationError, PreflightRefused
+    from distroless_factory.lifecycle.identity import OperationId
+    from distroless_factory.lifecycle.model import Environment
+    invocation = invocation_class(command.PLAN, args.config, Environment.DEV, OperationId.parse(args.op_id),
+                                  release=args.release, window=args.window)
+    try:
+        composed = compose(invocation)
+    except PreflightRefused:
+        raise Refused('the identity of the session is not the one of the configuration') from None
+    except ConfigurationError:
+        raise Refused('the configuration or the window is refused') from None
+    if composed.config_sha256 != args.config_sha256:
+        raise Refused('the configuration is not the one of the dispatch')
+    return composed
+
+
+def registered_release(composed, release_text, units, digests, source_sha):
+    """The Release registered under ``release_text``, bound to the inputs: source, units and every digest, exactly."""
+    from distroless_factory.lifecycle.identity import IdentityError, ReleaseId, ReleaseRef
+    ports = composed.ports
+    producers = tuple(ports.policies.accepted_producers())
+    if len(producers) != 1:
+        raise Refused('exactly one accepted producer is needed')
+    try:
+        ref = ReleaseRef(producers[0], ReleaseId.parse(release_text))
+    except IdentityError:
+        raise Refused('the release is not an identifier') from None
+    record = ports.releases.release_record(ref)
+    if record is None:
+        raise Refused('no Release is registered for this identifier')
+    release = record.release
+    if release.source_sha != source_sha:
+        raise Refused('the source commit of the Release is not the one of the dispatch')
+    if sorted(str(unit) for unit in release.units) != sorted(units):
+        raise Refused('the units of the Release are not the ones of the dispatch')
+    if {image.artifact: image.digest for image in release.images} != digests:
+        raise Refused('the digests of the Release are not exactly the ones of the dispatch')
+    return release
+
+
+def catalog_repositories(prefix):
+    from distroless_factory.catalog.units import catalog_artifacts
+    return {prefix + artifact for artifact in catalog_artifacts()}
+
+
+def configuration_of(path):
+    """The DEV section of the configuration and its digest, read before any client exists."""
+    from distroless_factory.composition import ConfigurationError, load_configuration
+    from distroless_factory.lifecycle.model import Environment
+    try:
+        factory, digest = load_configuration(path)
+    except ConfigurationError:
+        raise Refused('the configuration is refused') from None
+    found = [item for item in factory.environments if item.environment is Environment.DEV]
+    if len(found) != 1:
+        raise Refused('the configuration has no DEV section')
+    return found[0], digest
+
+
+# --- the three steps -----------------------------------------------------------------------------------------
+
+def write_new(path, document):
+    """Write ``document`` as JSON to a path that must not exist (create-once, owner only)."""
+    data = json.dumps(document, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + '\n'
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+        handle.write(data)
+    return hashlib.sha256(data.encode('utf-8')).hexdigest()
+
+
+def common_document(record, args, members):
+    return {'record': record, 'schema_version': SCHEMA, 'sha': args.sha, 'config_sha256': args.config_sha256,
+            'release': args.release, 'source_sha': args.source_sha, 'window': args.window, 'op_id': args.op_id,
+            'units': sorted(args.units.split(' ')),
+            'members': [{'artifact': artifact, 'digest': members[artifact]} for artifact in sorted(members)]}
+
+
+def step_ready(args, *, compose, guard_installer=install_guard):
+    from distroless_factory.composition import Command, Invocation
+    units, digests = check_inputs(args)
+    configuration, digest = configuration_of(args.config)
+    if digest != args.config_sha256:
+        raise Refused('the configuration is not the one of the dispatch')
+    guard_installer(COMPOSITION_READS, account=configuration.account,
+                    repositories=catalog_repositories(configuration.registry.repository_prefix),
+                    bucket=configuration.records.bucket)
+    composed = compose_dev(args, compose, Invocation, Command)
+    registered_release(composed, args.release, units, digests, args.source_sha)
+    write_new(args.out, common_document(READY, args, digests))
+    sys.stdout.write(f'ready: release {args.release} bound to {len(digests)} member digest(s)\n')
+    return CONFORM
+
+
+def read_ready(args, digests):
+    """``ready.json`` of the first step, which must say exactly what the inputs of this step say."""
+    try:
+        document = json.loads(Path(args.ready).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        raise Refused('the report of the ready step cannot be read') from None
+    expected = common_document(READY, args, digests)
+    if document != expected:
+        raise Refused('the report of the ready step is not of these inputs')
+    return document
+
+
+def step_prefetch(args, *, prefetch_main=None, guard_installer=install_guard):
+    units, digests = check_inputs(args)
+    read_ready(args, digests)
+    configuration, digest = configuration_of(args.config)
+    if digest != args.config_sha256:
+        raise Refused('the configuration is not the one of the dispatch')
+    prefix = configuration.registry.repository_prefix
+    guard_installer(PREFETCH_READS, account=configuration.account,
+                    repositories={prefix + artifact for artifact in digests})
+    if prefetch_main is None:
+        import prefetch_candidate
+        prefetch_main = prefetch_candidate.main
+    for artifact in sorted(digests):
+        out = Path(args.layouts) / artifact / digests[artifact]
+        code = prefetch_main([configuration.account, configuration.region, prefix + artifact, digests[artifact],
+                              str(out)])
+        if code != 0:
+            raise Refused(f'the pre-fetch of {artifact} did not conclude')
+    sys.stdout.write(f'prefetch: {len(digests)} layout(s) by digest\n')
+    return CONFORM
+
+
+def judge(release, report):
+    """(verdict, members) of the verifier calls: every member needs TRUST and SCAN PASSED on its exact digest."""
+    calls = report.get('calls') or []
+    found = {}
+    for call in calls:
+        image = call.get('image') or {}
+        for item in call.get('gates') or []:
+            found[(image.get('artifact'), image.get('digest'), item['gate'])] = item['status']
+    members, verdict = [], CONFORM
+    for image in release.images:
+        gates = {gate: found.get((image.artifact, image.digest, gate)) for gate in GATES}
+        members.append({'artifact': image.artifact, 'digest': image.digest, 'gates': gates})
+        if any(status is None for status in gates.values()):
+            verdict = max(verdict, NOT_CONCLUDED)
+        elif any(status != 'PASSED' for status in gates.values()):
+            verdict = max(verdict, NOT_CONFORM)
+    return verdict, members
+
+
+def step_verify(args, *, compose, guard_installer=install_guard):
+    from distroless_factory.composition import Command, Invocation
+    from distroless_factory.adapters.verifier_report import VerifierEvidenceError
+    from distroless_factory.lifecycle.identity import OperationId
+    from distroless_factory.lifecycle.ports import PortError
+    units, digests = check_inputs(args)
+    read_ready(args, digests)
+    configuration, digest = configuration_of(args.config)
+    if digest != args.config_sha256:
+        raise Refused('the configuration is not the one of the dispatch')
+    guard = guard_installer(COMPOSITION_READS, account=configuration.account,
+                            repositories=catalog_repositories(configuration.registry.repository_prefix),
+                            bucket=configuration.records.bucket)
+    composed = compose_dev(args, compose, Invocation, Command)
+    release = registered_release(composed, args.release, units, digests, args.source_sha)
+    # CL-09 section 9.9, item 4: the log accepts only the images of the plan it was given.
+    composed.verifier_log.deliver_plan(SimpleNamespace(op_id=OperationId.parse(args.op_id), release=release))
+    ended = None
+    for image in release.images:
+        try:
+            composed.ports.verifier.verify(composed.configuration.environment, release.ref.producer, image)
+        except (PortError, VerifierEvidenceError) as error:
+            ended = type(error).__name__
+            break
+    report = composed.verifier_log.report()
+    verdict, members = judge(release, report)
+    if ended is not None:
+        verdict = max(verdict, NOT_CONCLUDED)
+    document = common_document(RECEIPT, args, digests)
+    document.update({'members': members, 'verdict': ('CONFORM', 'NOT_CONFORM', None, 'NOT_CONCLUDED')[verdict],
+                     'ended_by': ended, 'verifier': report,
+                     'aws': {'seen': sorted({f'{service}:{operation}' for service, operation in guard.seen}),
+                             'refused': sorted({f'{service}:{operation}' for service, operation in guard.refused})}})
+    write_new(args.out, document)
+    sys.stdout.write(f'verify: {document["verdict"]}\n')
+    return verdict
+
+
+# --- the command line ----------------------------------------------------------------------------------------
+
+def parser():
+    top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    steps = top.add_subparsers(dest='step', required=True)
+    for name in ('ready', 'prefetch', 'verify'):
+        sub = steps.add_parser(name)
+        for option in ('config', 'config-sha256', 'sha', 'window', 'release', 'source-sha', 'units', 'digests',
+                       'op-id'):
+            sub.add_argument('--' + option, required=True)
+        if name == 'ready':
+            sub.add_argument('--out', required=True)
+        else:
+            sub.add_argument('--ready', required=True)
+        if name == 'prefetch':
+            sub.add_argument('--layouts', required=True)
+        if name == 'verify':
+            sub.add_argument('--out', required=True)
+    return top
+
+
+def main(argv=None, *, compose=None, prefetch_main=None, guard_installer=install_guard):
+    args = parser().parse_args(argv)
+    try:
+        if not OPERATION.fullmatch(args.op_id):
+            raise Refused('the operation is not an op-promote identifier')
+        if args.step == 'prefetch':
+            return step_prefetch(args, prefetch_main=prefetch_main, guard_installer=guard_installer)
+        if compose is None:
+            from distroless_factory.composition import compose as real_compose
+            compose = real_compose
+        step = step_ready if args.step == 'ready' else step_verify
+        return step(args, compose=compose, guard_installer=guard_installer)
+    except Refused as error:
+        sys.stderr.write(f'refused: {error}\n')
+        return REFUSED
+    except base.WriteRefused as error:
+        sys.stderr.write(f'refused: {error}\n')
+        return REFUSED
+    except Exception as error:   # noqa: BLE001 -- anything else is a defect, never a pass
+        traceback.print_exception(type(error), error, error.__traceback__, file=sys.stderr)
+        return DEFECT
+
+
+if __name__ == '__main__':
+    sys.exit(main())

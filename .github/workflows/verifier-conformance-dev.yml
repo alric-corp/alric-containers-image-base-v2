@@ -1,0 +1,441 @@
+# Protected entry of the verifier conformance (M3-11, #35; admission #35/7646754674). Manual only, DEV only, read only.
+#
+# It runs the REAL verifier (cosign and Trivy through ToolsArtifactVerifier, as the promotion does) on the exact
+# digests of one registered Release and ends in a receipt. It writes nothing: no record, no registry object, no
+# stable tag, no approval. The only artifact is the sanitized receipt of the run.
+#
+# One job, the only one that may request an OIDC token, and it runs on develop only: the job condition and the
+# first step both refuse any other ref before a token exists (guard C2a of #241). The three steps that reach AWS
+# each get a session of their own of the EXISTING DEV role, and each runs a process whose guard refuses every
+# operation that is not a read of the nominal registry, repository or bucket:
+#   1. ready:    the Release is read by its identifier and bound to the inputs of the dispatch (SHA, configuration,
+#                identity, source commit, units and the exact digest of every member); any difference ends the job;
+#   2. prefetch: the layout of every member is fetched BY DIGEST. It is the only process with the credential for the
+#                layers, and it is not a process of the tools;
+#   3. verify:   the same binding again, then TRUST and SCAN on every member digest, in the no-network namespace
+#                the composition proves, with the environment the tool transport rebuilds.
+# The job fails unless every member has TRUST and SCAN PASSED. Whatever the verifier cannot conclude is not a pass.
+#
+# Nothing here is a new IAM statement, variable, secret or Environment: the identity, the configuration and the
+# option B variable are the ones promote-dev.yml uses, and they are read, never written. The tools and the
+# vulnerability databases are installed by the step of promote-dev.yml that installs them; the SHA-256 of each
+# binary is pinned here in literal, and the step stops when the pin of the installed package differs from it.
+#
+# workflow_dispatch is the only trigger. No workflow_call, no schedule, no push. Nothing is copied from
+# promote-dev.yml: the step "Extract the shared steps" reads them from the promote-dev.yml of the same commit.
+#
+# What this does not cover: the real services (the receipt says what ran, not what AWS stores), a binary swapped
+# after its check and before the run, and the role's own policy, which can write: the guard is code, not IAM.
+name: Factory - Conformidade do verificador DEV (manual)
+
+run-name: verifier conformance DEV release ${{ inputs.release }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA to run; the head of develop
+        required: true
+        type: string
+        default: ''
+      window:
+        description: Authorized DEV window identifier
+        required: true
+        type: string
+        default: ''
+      config_sha256:
+        description: SHA-256 of the DEV operational configuration of the window
+        required: true
+        type: string
+        default: ''
+      release:
+        description: Release to verify, r<run>-a<attempt>; it must already have its release record
+        required: true
+        type: string
+        default: ''
+      source_sha:
+        description: Full source build SHA of that release
+        required: true
+        type: string
+        default: ''
+      units:
+        description: The units of that release, as in the catalog, separated by single spaces
+        required: true
+        type: string
+        default: ''
+      digests:
+        description: The index digest of every member, artifact=sha256:<hex> pairs separated by single spaces
+        required: true
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verifier-conformance-dev:
+    name: Verifier conformance on DEV
+    # The only job that assumes the DEV role, and only on develop (guard C2a of #241).
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' }}
+    runs-on: ubuntu-24.04
+    # Not less than the sum of the step limits below.
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      id-token: write
+    # The literal group of the DEV destination (KI-30 §8.6), the one of promote-dev.yml. A run in progress is
+    # never cancelled by a newer one.
+    concurrency:
+      group: factory-v2-destination-DEV
+      cancel-in-progress: false
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_WINDOW: ${{ inputs.window }}
+      DISPATCH_CONFIG_SHA256: ${{ inputs.config_sha256 }}
+      DISPATCH_RELEASE: ${{ inputs.release }}
+      DISPATCH_SOURCE_SHA: ${{ inputs.source_sha }}
+      DISPATCH_UNITS: ${{ inputs.units }}
+      DISPATCH_DIGESTS: ${{ inputs.digests }}
+      FACTORY_PUBLIC_VERSION: 0.1.0.dev0
+    steps:
+      - name: Check the dispatch inputs
+        timeout-minutes: 2
+        env:
+          GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+          OPTION_B: ${{ vars.FACTORY_V2_DEV_OPTION_B }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "manual dispatch required"
+          [ "$GITHUB_REPOSITORY" = alric-corp/alric-containers-image-base-v2 ] || fail "unauthorized emitter"
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "develop required"
+          [ "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/verifier-conformance-dev.yml@refs/heads/develop" ] || fail "unexpected emitting workflow"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ && "$DISPATCH_SHA" = "$GITHUB_SHA" ]] || fail "sha must be the dispatched head of develop"
+          [[ "$DISPATCH_WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || fail "invalid window"
+          [[ "$DISPATCH_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "invalid config digest"
+          [[ "$DISPATCH_RELEASE" =~ ^r[1-9][0-9]*-a[1-9][0-9]*$ ]] || fail "release must be r<run>-a<attempt>"
+          [[ "$DISPATCH_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "invalid source sha"
+          unit='[a-z0-9][a-z0-9-]{0,62}'
+          [[ "$DISPATCH_UNITS" =~ ^${unit}(\ ${unit})*$ ]] || fail "units must be unit ids separated by one space"
+          pair="${unit}=sha256:[0-9a-f]{64}"
+          [[ "$DISPATCH_DIGESTS" =~ ^${pair}(\ ${pair})*$ ]] || fail "digests must be artifact=sha256:<hex> pairs separated by one space"
+          # Without option B the verifier cannot prove the confinement and concludes nothing: refuse here.
+          [ "$OPTION_B" = true ] || fail "option B (FACTORY_V2_DEV_OPTION_B) must be true for this conformance"
+          echo "inputs accepted"
+
+      - name: Check out the authorized commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the checked-out commit
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the authorized commit"; exit 1; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
+          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          echo "checkout at ${DISPATCH_SHA}, detached and clean"
+
+      - name: Set up Python
+        timeout-minutes: 10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Extract the shared steps of promote-dev.yml
+        timeout-minutes: 2
+        run: |
+          # The shared steps are read from the promote-dev.yml of this same checked-out commit, by their exact
+          # names, as GitHub reads a literal run block (indentation of the block removed, one final newline). The
+          # literal entries of a step's env (never an expression) go to a file of their own. Each extract is
+          # recorded by SHA-256; a missing or repeated step fails.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/shared"
+          python3 -I - "$GITHUB_WORKSPACE/.github/workflows/promote-dev.yml" "$base/shared" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import hashlib, pathlib, re, sys
+          SHARED = {
+              'install-cli': 'Install the pinned CLI (KI-16, slice 2)',
+              'read-back': 'Read back the CLI identity (CL-17 §3.2.8)',
+              'install-sdk': 'Install the pinned AWS SDK into the CLI venv',
+              'prepare': 'Prepare the configuration and the profiles',
+              'verifier-tools': 'Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root',
+              'no-network': 'Option B - prove the no-network namespace has only loopback and no route',
+          }
+          LITERAL = re.compile(r' {10}([A-Z][A-Z0-9_]*): ([A-Za-z0-9._:/-]+)')
+          lines = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8').split('\n')
+          out = pathlib.Path(sys.argv[2])
+          for file, name in SHARED.items():
+              starts = [i for i, line in enumerate(lines) if line == f'      - name: {name}']
+              if len(starts) != 1:
+                  sys.exit(f'promote-dev.yml has {len(starts)} steps named {name!r}')
+              i = starts[0] + 1
+              literals = []
+              while i < len(lines) and lines[i] != '        run: |':
+                  if lines[i].startswith('      - name: '):
+                      sys.exit(f'the step {name!r} has no literal run block')
+                  found = LITERAL.fullmatch(lines[i])
+                  if found:
+                      literals.append(f'{found[1]}={found[2]}')
+                  i += 1
+              body = []
+              for line in lines[i + 1:]:
+                  if line.strip() and not line.startswith(' ' * 10):
+                      break
+                  body.append(line[10:])
+              while body and not body[-1]:
+                  body.pop()
+              if not body:
+                  sys.exit(f'the step {name!r} has an empty run block')
+              text = '\n'.join(body) + '\n'
+              (out / f'{file}.sh').write_text(text, encoding='utf-8')
+              (out / f'{file}.env').write_text(''.join(item + '\n' for item in literals), encoding='utf-8')
+              print(f'shared step {name!r}: sha256 {hashlib.sha256(text.encode()).hexdigest()}, '
+                    f'{len(literals)} literal env entr{"y" if len(literals) == 1 else "ies"}')
+          PY
+
+      - name: Install the pinned CLI (shared with promote-dev)
+        timeout-minutes: 20
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/install-cli.sh"
+
+      - name: Read back the CLI identity (shared with promote-dev)
+        timeout-minutes: 5
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/read-back.sh"
+
+      - name: Install the pinned AWS SDK (shared with promote-dev)
+        timeout-minutes: 10
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/install-sdk.sh"
+
+      - name: Prepare the configuration, the profiles and the helpers (shared with promote-dev)
+        timeout-minutes: 5
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.DEV_CONFIG_BUCKET }}
+          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          set -euo pipefail
+          if [ "${DEV_CONFIG_MATCHES:-}" != true ]; then
+            echo "::error::the masked DEV config must match the admitted configuration"
+            exit 1
+          fi
+          base="$RUNNER_TEMP/factory-v2"
+          # The same configuration (checked against config_sha256), web identity profiles and OIDC client as
+          # promote-dev.yml.
+          bash --noprofile --norc -eo pipefail "$base/shared/prepare.sh"
+          # One profile per step that reaches AWS, from the inspect profile of the shared step: only the token
+          # file and the session name change, so CloudTrail tells each step apart.
+          for label in c1-ready c2-prefetch c3-verify; do
+            mkdir -p "$base/identity/$label"
+            python3 -I - "$base/identity/1-inspect/aws-config" "$base/identity/$label/aws-config" "$label" <<'PY'
+          import sys
+          source, target, label = sys.argv[1:4]
+          text = open(source, encoding='utf-8').read()
+          for old, new in (('/identity/1-inspect/oidc-token', f'/identity/{label}/oidc-token'),
+                           ('-1-inspect\n', f'-{label}\n')):
+              if text.count(old) != 1:
+                  sys.exit('the shared inspect profile is not in the expected form')
+              text = text.replace(old, new)
+          open(target, 'w', encoding='utf-8').write(text)
+          PY
+          done
+          # The scripts of this commit, in a folder of their own: the entry, the guard it imports and the
+          # pre-fetch it calls. Read only for every process that runs them.
+          install -m 0644 "$GITHUB_WORKSPACE/pipeline/scripts/verifier_conformance_entry.py" "$base/bin/verifier_conformance_entry.py"
+          install -m 0644 "$GITHUB_WORKSPACE/pipeline/scripts/health_collect_guard.py" "$base/bin/health_collect_guard.py"
+          install -m 0644 "$GITHUB_WORKSPACE/pipeline/scripts/prefetch_candidate.py" "$base/bin/prefetch_candidate.py"
+          mkdir -p "$base/reports" "$base/run"
+          echo "configuration, profiles and helpers ready"
+
+      - name: Option B - pin the tools (SHA-256 literal) and install them (shared with promote-dev)
+        timeout-minutes: 30
+        env:
+          # The literal pins of this workflow. The installed package must say the same, or the step stops:
+          # a pin changed in one place only is never run.
+          PINNED_COSIGN: v3.1.3
+          PINNED_COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
+          PINNED_TRIVY: 0.76.2
+          PINNED_TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          installed="$(env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/python" -I -c \
+            'import distroless_factory.drivers.verifier_tools as v; print(v.COSIGN_PIN, v.COSIGN_SHA256, v.TRIVY_PIN, v.TRIVY_SHA256)')" \
+            || { echo "::error::the pins could not be read from the installed CLI"; exit 1; }
+          [ "$installed" = "${PINNED_COSIGN} ${PINNED_COSIGN_SHA256} ${PINNED_TRIVY} ${PINNED_TRIVY_SHA256}" ] \
+            || { echo "::error::the pins of the installed package are not the literal pins of this workflow"; exit 1; }
+          echo "pins agree: cosign ${PINNED_COSIGN} ${PINNED_COSIGN_SHA256}, Trivy ${PINNED_TRIVY} ${PINNED_TRIVY_SHA256}"
+          set -a; . "$base/shared/verifier-tools.env"; set +a
+          bash --noprofile --norc -eo pipefail "$base/shared/verifier-tools.sh"
+
+      - name: Option B - prove the no-network namespace (shared with promote-dev)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          # The proof is kept with the reports: it is the evidence of the isolation of the network.
+          bash --noprofile --norc -eo pipefail "$base/shared/no-network.sh" | tee "$base/reports/network-isolation.txt"
+
+      - name: Step 1 of 3 - ready (bind the Release to the inputs)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          label=c1-ready
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          # The token leaves the disk on any exit of this shell (a SIGKILL cannot run a trap).
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/python" -I "$base/bin/verifier_conformance_entry.py" ready \
+            --config "$base/config/dev.toml" --config-sha256 "$DISPATCH_CONFIG_SHA256" --sha "$DISPATCH_SHA" \
+            --window "$DISPATCH_WINDOW" --release "$DISPATCH_RELEASE" --source-sha "$DISPATCH_SOURCE_SHA" \
+            --units "$DISPATCH_UNITS" --digests "$DISPATCH_DIGESTS" --op-id "$op_id" \
+            --out "$base/reports/ready.json" \
+            > "$base/reports/$label.stdout.txt" 2> "$base/reports/$label.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/reports/$label.exit"
+          cat "$base/reports/$label.stdout.txt" "$base/reports/$label.stderr.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$rc" = 0 ] || { echo "::error::NO_GO: the Release is not the one of the dispatch (exit ${rc})"; exit 1; }
+
+      - name: Step 2 of 3 - pre-fetch the layout of every member by digest
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          label=c2-prefetch
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          # Least privilege: this process carries the credential for the layers, runs as the runner (NOT sudo)
+          # and is not a process of the tools. layouts is owned by the runner uid (0755); umask 022 so the
+          # uid-dropped tools read every blob.
+          umask 022
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            AWS_PROFILE=factory-v2-dev-operator \
+            "$base/venv/bin/python" -I "$base/bin/verifier_conformance_entry.py" prefetch \
+            --config "$base/config/dev.toml" --config-sha256 "$DISPATCH_CONFIG_SHA256" --sha "$DISPATCH_SHA" \
+            --window "$DISPATCH_WINDOW" --release "$DISPATCH_RELEASE" --source-sha "$DISPATCH_SOURCE_SHA" \
+            --units "$DISPATCH_UNITS" --digests "$DISPATCH_DIGESTS" --op-id "$op_id" \
+            --ready "$base/reports/ready.json" --layouts /opt/factory-v2/layouts \
+            > "$base/reports/$label.stdout.txt" 2> "$base/reports/$label.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/reports/$label.exit"
+          cat "$base/reports/$label.stdout.txt" "$base/reports/$label.stderr.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$rc" = 0 ] || { echo "::error::the pre-fetch did not conclude (exit ${rc})"; exit 1; }
+          # Explicit read modes, independent of the process umask.
+          find /opt/factory-v2/layouts -type d -exec chmod 0755 {} +
+          find /opt/factory-v2/layouts -type f -exec chmod 0644 {} +
+
+      - name: Step 3 of 3 - verify TRUST and SCAN on every member digest
+        timeout-minutes: 60
+        run: |
+          # The exit status is recorded and judged by the step "Verdict", after the reports are kept.
+          base="$RUNNER_TEMP/factory-v2"
+          label=c3-verify
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/python" -I "$base/bin/verifier_conformance_entry.py" verify \
+            --config "$base/config/dev.toml" --config-sha256 "$DISPATCH_CONFIG_SHA256" --sha "$DISPATCH_SHA" \
+            --window "$DISPATCH_WINDOW" --release "$DISPATCH_RELEASE" --source-sha "$DISPATCH_SOURCE_SHA" \
+            --units "$DISPATCH_UNITS" --digests "$DISPATCH_DIGESTS" --op-id "$op_id" \
+            --ready "$base/reports/ready.json" --out "$base/reports/receipt.json" \
+            > "$base/reports/$label.stdout.txt" 2> "$base/reports/$label.stderr.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/reports/$label.exit"
+          echo "verify ended with exit status ${rc}"
+
+      - name: Verdict
+        timeout-minutes: 5
+        run: |
+          # No network. Green only for a receipt of this run, with every member CONFORM and exit status 0.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          python3 -I - "$base/reports" "$DISPATCH_SHA" "$DISPATCH_RELEASE" "$DISPATCH_CONFIG_SHA256" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, pathlib, sys
+          reports, sha, release, config = pathlib.Path(sys.argv[1]), *sys.argv[2:5]
+          code = int((reports / 'c3-verify.exit').read_text().strip())
+          receipt = json.loads((reports / 'receipt.json').read_text(encoding='utf-8'))
+          bound = (receipt.get('record'), receipt.get('sha'), receipt.get('release'), receipt.get('config_sha256'))
+          if bound != ('verifier-conformance-receipt', sha, release, config):
+              sys.exit('the receipt is not of this run')
+          for member in receipt['members']:
+              print(f'{member["artifact"]} {member["digest"]} TRUST {member["gates"]["TRUST"]} SCAN {member["gates"]["SCAN"]}')
+          if (code, receipt.get('verdict')) != (0, 'CONFORM'):
+              sys.exit(f'verifier conformance: {receipt.get("verdict")} (exit {code})')
+          print(f'verifier conformance of {release}: CONFORM, {len(receipt["members"])} member(s)')
+          PY
+
+      - name: Sanitize the reports
+        # always(): a refused or failed run keeps its evidence; only the sanitized copy is uploaded.
+        if: always()
+        timeout-minutes: 5
+        env:
+          # The shared sanitizer refuses missing values. Withhold a copy if it fails parity.
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ACCOUNT || '' }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_ROLE || '' }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET && secrets.DEV_CONFIG_BUCKET || '' }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/public"
+          [ -d "$base/reports" ] || { echo "no reports to sanitize"; exit 0; }
+          python3 -I - "$base/reports" "$base/public" <<'PY'
+          import os, pathlib, re, sys
+          source, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          account = os.environ.get('FACTORY_V2_DEV_ACCOUNT', '')
+          role_arn = os.environ.get('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', '')
+          bucket = os.environ.get('FACTORY_V2_DEV_RECORDS_BUCKET', '')
+          if not (account and role_arn and bucket):
+              sys.exit('the identifiers to remove are not known; nothing is published')
+          role = role_arn.rpartition('/')[2]
+          rules = [(re.compile(r'arn:aws[a-z-]*:[^"\s]*'), '<ARN>'), (re.compile(r'\bARO[A-Z0-9]{12,}'), '<ROLE-ID>')]
+          literals = [(role_arn, '<ARN>'), (bucket, '<BUCKET>'), (role, '<ROLE>'), (account, '<ACCOUNT>')]
+          for path in sorted(source.iterdir()):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              text = path.read_text(encoding='utf-8', errors='replace')
+              for literal, placeholder in literals:
+                  text = text.replace(literal, placeholder)
+              for pattern, placeholder in rules:
+                  text = pattern.sub(placeholder, text)
+              if any(literal in text for literal, _ in literals) or 'arn:aws' in text:
+                  sys.exit(f'{path.name}: an identifier remains after sanitizing; nothing is published')
+              (target / path.name).write_text(text, encoding='utf-8')
+          print(f'sanitized {len(list(target.iterdir()))} file(s)')
+          PY
+
+      - name: Upload the sanitized receipt (retention RD-09)
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-dev-verifier-conformance-receipt-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-v2/public/
+          if-no-files-found: error
+          include-hidden-files: false
+          # RD-09: 90 days, declared in .github/artifact-retention.json.
+          retention-days: 90
