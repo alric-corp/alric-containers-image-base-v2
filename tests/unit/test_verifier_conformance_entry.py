@@ -1009,6 +1009,21 @@ class TestPrefetch(Steps):
         self.assertEqual(seen['repositories'], {f'image-base-{name}' for name in self.world.digests})
         self.assertNotIn('bucket', seen)
 
+    def test_the_line_of_the_prefetch_module_never_reaches_the_stdout_of_the_entry(self):
+        # OP 3 on #35/7677474508 (P3-1): that stdout is tee'd into the step summary; only the closed line may go there.
+        def noisy(argv):
+            print(f'pre-fetched LEAK-MARKER@{argv[3]} into {argv[4]}')
+            return 0
+        ready = self.ready()
+        out, err = io.StringIO(), io.StringIO()
+        argv = self.world.args('prefetch') + ['--ready', str(ready), '--layouts', str(self.dir)]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.entry.main(argv, compose=self.world.compose, guard_installer=lambda *a, **k: FakeGuard(),
+                                   prefetch_main=noisy)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), f'prefetch: {len(self.world.digests)} layout(s) by digest\n')
+        self.assertNotIn('LEAK-MARKER', out.getvalue() + err.getvalue())
+
     def test_a_failed_fetch_ends_refused(self):
         self.world.prefetch_main = lambda argv: 1
         self.assertEqual(self.world.run('prefetch', ready=self.ready()), 2)
@@ -1021,6 +1036,16 @@ class TestPrefetch(Steps):
         other = ' '.join(f'{k}={"sha256:" + "8" * 64 if k == name else v}' for k, v in sorted(self.world.digests.items()))
         self.assertEqual(self.world.run('prefetch', ready=ready, digests=other), 2)
         self.assertEqual(calls, [])
+
+
+class TestDocstring(unittest.TestCase):
+    def test_the_docstring_does_not_list_the_observed_guarantees_as_not_covered(self):
+        # OP 3 on #35/7677474508 (P3-2)
+        doc = load('verifier_conformance_entry').__doc__
+        covered, _, not_covered = doc.partition('Not covered:')
+        self.assertIn('observed per member and per tool run', covered)
+        self.assertNotIn('the proofs\nE-1 to E-6', not_covered)
+        self.assertIn('a tool transport that is not ``SubprocessVerifierTools``', not_covered)
 
 
 class TestRealConfiguration(unittest.TestCase):

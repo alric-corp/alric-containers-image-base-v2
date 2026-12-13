@@ -40,12 +40,17 @@ invocation, the configuration, the identity or the binding is refused, nothing w
 beyond that; 3 not concluded (a verifier call was Indeterminate, or the gates did not cover every
 member); 70 a defect. A report names no account, role, bucket, ARN or URL.
 
-Not covered: the real services (the offline stand-ins of the tests are never evidence of them), the proofs
-E-1 to E-6 of the contract (the workflow records the isolation of the network before ``verify`` and the
-receipt carries the verifier evidence of each call), and the role's own policy, which can write.
+The guarantees E-1 to E-6 of the L-20 are observed per member and per tool run (``ProofRecorder``, ``judge``) and the
+receipt carries those observations. Not covered: the real services (the offline stand-ins of the tests are never
+evidence of them); a tool transport that is not ``SubprocessVerifierTools`` (its runs are not observed, so the member
+is NOT_CONCLUDED); a process that does not go through ``SubprocessVerifierTools.run``; the word of the transport about
+the no-network namespace, which the workflow proves apart before ``verify`` (the isolation file); a run that ends in an
+error, which leaves no observation; and the role's own policy, which can write.
 """
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -332,8 +337,12 @@ def step_prefetch(args, *, prefetch_main=None, guard_installer=install_guard):
         prefetch_main = prefetch_candidate.main
     for artifact in sorted(digests):
         out = Path(args.layouts) / artifact / digests[artifact]
-        code = prefetch_main([configuration.account, configuration.region, prefix + artifact, digests[artifact],
-                              str(out)])
+        # The pre-fetch module prints its own line (repository, digest and layout path); it is not part of the closed line
+        # of this entry and must not reach the step summary, so its stdout is discarded here (what it fetched is already in
+        # the ready report by digest). Its diagnostics on stderr stay in the reports, which only the sanitizer publishes.
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = prefetch_main([configuration.account, configuration.region, prefix + artifact, digests[artifact],
+                                  str(out)])
         if code != 0:
             raise Refused(f'the pre-fetch of {artifact} did not conclude')
     sys.stdout.write(f'prefetch: {len(digests)} layout(s) by digest\n')
