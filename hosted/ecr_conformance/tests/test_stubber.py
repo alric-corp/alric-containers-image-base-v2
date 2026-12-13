@@ -110,9 +110,10 @@ class K04Tests(StubberCase):
             self.raw.add_client_error('batch_get_image', batch[1], 'x', batch[0], expected_params=request)
 
     def test_repository_not_found_twice_confirms_h31(self):
+        # a Stubber answer carries no received bytes, so TE-2 cannot count: H-31 stands, the case does not conclude
         self.expect((400, 'RepositoryNotFoundException'), (400, 'RepositoryNotFoundException'))
         self.run.k04()
-        self.assertEqual((self.result('K-04'), self.verdict('H-31')), (rc.CONFORME, rc.CONFIRMADA))
+        self.assertEqual((self.result('K-04'), self.verdict('H-31')), (rc.INCONCLUSIVO, rc.CONFIRMADA))
 
     def test_image_not_found_or_a_200_refutes_h31(self):
         for describe, batch in (((400, 'ImageNotFoundException'), (400, 'RepositoryNotFoundException')),
@@ -133,11 +134,12 @@ class K04Tests(StubberCase):
     def te2_note(self):
         return next(note for note in self.run.cases['K-04'].notes if note.startswith('TE-2'))
 
-    def test_te2_a_signed_400_repository_not_found_counts_and_names_only_the_absent_repository(self):
+    def test_te2_a_typed_400_without_received_bytes_does_not_count_and_names_only_the_absent_repository(self):
+        # the counting case, with real bytes, is pinned end to end in test_run (E5PairsTests)
         self.expect((400, 'RepositoryNotFoundException'), (400, 'RepositoryNotFoundException'))
         self.run.k04()
-        self.assertEqual(self.result('K-04'), rc.CONFORME)
-        self.assertIn("(400, 'RepositoryNotFoundException')", self.te2_note())
+        self.assertEqual(self.result('K-04'), rc.INCONCLUSIVO)
+        self.assertIn('does not carry', self.te2_note())
         step = self.run.cases['K-04'].steps[-1]
         self.assertEqual(step['step'], 'DescribeRepositories on the absent name (TE-2)')
         self.assertEqual([call['operation'] for call in step['calls']], ['DescribeRepositories'])
@@ -171,6 +173,32 @@ class K04Tests(StubberCase):
                     repositories=(403, 'AccessDeniedException'))
         self.run.k04()
         self.assertEqual((self.result('K-04'), self.verdict('H-31')), (rc.DIVERGENTE, rc.REFUTADA))
+
+
+class Te2BoundTests(unittest.TestCase):
+    """te2_bound: the one recorded call must carry valid bytes, status 400 and the same code in bytes and SDK."""
+    GOOD = {'operation': 'DescribeRepositories', 'status': 400, 'wire_validation': 'VALID',
+            'wire_error_code': 'RepositoryNotFoundException', 'code': 'RepositoryNotFoundException'}
+
+    def bound(self, *calls):
+        case = rc.CaseRecord('K-04')
+        case.steps.append({'step': 'x', 'calls': [dict(call) for call in calls]})
+        return rc.Run.te2_bound(case)
+
+    def test_the_agreeing_call_binds(self):
+        self.assertTrue(self.bound(self.GOOD))
+
+    def test_each_field_that_disagrees_unbinds(self):
+        for field, value in (('status', 200), ('status', 403), ('wire_validation', 'response bytes are not UTF-8'),
+                             ('wire_error_code', 'FutureUnknownException'), ('wire_error_code', None),
+                             ('code', 'ImageNotFoundException'), ('code', None)):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(self.bound({**self.GOOD, field: value}))
+
+    def test_exactly_one_describe_repositories_call_is_needed(self):
+        self.assertFalse(self.bound())
+        self.assertFalse(self.bound(self.GOOD, self.GOOD))
+        self.assertFalse(self.bound({**self.GOOD, 'operation': 'DescribeImages'}))
 
 
 class LayerCheckTests(StubberCase):

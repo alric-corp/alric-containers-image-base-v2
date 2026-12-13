@@ -1358,7 +1358,13 @@ class Run:
                                lambda: self.raw.describe_repositories(registryId=self.config.account,
                                                                       repositoryNames=[absent]))
         pair = (200, None) if ok == 'ok' else error_pair(answer)
-        if pair == (400, 'RepositoryNotFoundException'):
+        if pair == (400, 'RepositoryNotFoundException') and not self.te2_bound(case):
+            # the SDK names the code, but the received bytes of this very call do not support it
+            if result == CONFORME:
+                result = INCONCLUSIVO
+            notes.append('TE-2: the registered answer does not carry the typed 400 RepositoryNotFoundException '
+                         '(bytes, status or code disagree): the read does not count')
+        elif pair == (400, 'RepositoryNotFoundException'):
             notes.append(f'TE-2: DescribeRepositories of the absent name answered {pair}')
         elif ok == 'ok':
             result = DIVERGENTE
@@ -1368,6 +1374,18 @@ class Run:
                 result = INCONCLUSIVO
             notes.append(f'TE-2: DescribeRepositories of the absent name did not conclude: {pair}')
         self.end(case, result, *notes)
+
+    @staticmethod
+    def te2_bound(case: CaseRecord) -> bool:
+        """The TE-2 answer counts only if the one recorded call received valid bytes, status 400, and the
+        error code of those bytes is the typed RepositoryNotFoundException, as for the PutImage refusal."""
+        calls = [call for call in case.steps[-1].get('calls', []) if call['operation'] == 'DescribeRepositories']
+        if len(calls) != 1:
+            return False
+        call = calls[0]
+        return (call.get('status') == 400 and call.get('wire_validation') == 'VALID'
+                and call.get('wire_error_code') == 'RepositoryNotFoundException'
+                and call.get('code') == 'RepositoryNotFoundException')
 
     def k05(self):
         case = self.begin('K-05')

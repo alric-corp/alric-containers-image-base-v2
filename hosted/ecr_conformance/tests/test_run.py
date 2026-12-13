@@ -39,6 +39,37 @@ class E5PairsTests(support.OfflineCase):
         self.assertEqual((code, results(report)['K-04']), (rc.EXIT_INCONCLUSIVE, rc.INCONCLUSIVO), out)
         self.assertEqual(verdicts(report)['H-31'], rc.CONFIRMADA)
 
+    def test_te2_counts_only_when_the_received_bytes_carry_the_typed_code(self):
+        # the SDK types the answer from the query-error header, the registered bytes name another code:
+        # the typed 400 RepositoryNotFoundException is not carried by the bytes, so the read does not count
+        for wire in (('FutureUnknownException', 'RepositoryNotFoundException'),
+                     ('ImageNotFoundException', 'RepositoryNotFoundException')):
+            with self.subTest(wire=wire):
+                ecr = support.FakeEcr(te2_wire=wire)
+                code, report, out = self.run_main(ecr)
+                self.assertEqual((code, results(report)['K-04']), (rc.EXIT_INCONCLUSIVE, rc.INCONCLUSIVO), out)
+                self.assertEqual(verdicts(report)['H-31'], rc.CONFIRMADA)
+                k04 = next(c for c in report['cases'] if c['id'] == 'K-04')
+                self.assertTrue(any('does not carry' in note for note in k04['notes']), k04['notes'])
+                call = k04['steps'][-1]['calls'][0]
+                self.assertEqual((call['status'], call['code']), (400, 'RepositoryNotFoundException'))
+                self.assertNotEqual(call['wire_error_code'], 'RepositoryNotFoundException')
+                self.assertFalse(any(note.startswith('TE-2: DescribeRepositories of the absent name answered')
+                                     for note in k04['notes']))
+
+    def test_te2_a_body_that_names_it_while_the_sdk_types_another_code_does_not_count(self):
+        ecr = support.FakeEcr(te2_wire=('RepositoryNotFoundException', 'ImageNotFoundException'))
+        code, report, out = self.run_main(ecr)
+        self.assertEqual((code, results(report)['K-04']), (rc.EXIT_INCONCLUSIVE, rc.INCONCLUSIVO), out)
+
+    def test_te2_agreeing_bytes_and_header_count_with_or_without_the_namespace(self):
+        for wire in (('RepositoryNotFoundException', 'RepositoryNotFoundException'),
+                     ('com.amazonaws.ecr#RepositoryNotFoundException', None)):
+            with self.subTest(wire=wire):
+                ecr = support.FakeEcr(te2_wire=wire)
+                code, report, out = self.run_main(ecr)
+                self.assertEqual((code, results(report)['K-04']), (rc.EXIT_OK, rc.CONFORME), out)
+
     def test_te2_an_existing_absent_name_diverges_k04(self):
         ecr = support.FakeEcr(repositories=(support.REPOSITORY, support.ABSENT))
         code, report, _ = self.run_main(ecr)

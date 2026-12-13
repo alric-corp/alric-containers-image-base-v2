@@ -199,11 +199,12 @@ class OfflineCase(unittest.TestCase):
         return code, report, stdout.getvalue()
 
 
-def aws_response(status: int, body: bytes, content_type='application/x-amz-json-1.1'):
-    raw = urllib3.response.HTTPResponse(body=io.BytesIO(body), headers={'content-type': content_type},
+def aws_response(status: int, body: bytes, content_type='application/x-amz-json-1.1', extra_headers=None):
+    headers = {'content-type': content_type, **(extra_headers or {})}
+    raw = urllib3.response.HTTPResponse(body=io.BytesIO(body), headers=headers,
                                         status=status, preload_content=False)
     return botocore.awsrequest.AWSResponse(url='https://example.invalid/', status_code=status,
-                                           headers={'content-type': content_type}, raw=raw)
+                                           headers=headers, raw=raw)
 
 
 class Lost(Exception):
@@ -218,7 +219,8 @@ class FakeEcr:
     def __init__(self, *, repositories=(REPOSITORY,), mutability='IMMUTABLE_WITH_EXCLUSION',
                  exclusions=(('WILDCARD', 'stable'),), identical_push='ImageAlreadyExistsException',
                  index_types_accepted=True, image_status=True, stale_reads=0, extra_message='',
-                 untagged_exists='ImageAlreadyExistsException', recorded_untagged=False):
+                 untagged_exists='ImageAlreadyExistsException', recorded_untagged=False,
+                 te2_wire=None):
         self.repositories = {name: {'mutability': mutability, 'exclusions': exclusions} for name in repositories}
         self.images = {}       # (repository, digest) -> {'manifest', 'type', 'tags'}
         self.layers = set()    # (repository, digest)
@@ -233,6 +235,8 @@ class FakeEcr:
         self.stale_reads = stale_reads          # reads of stable that still give the old digest after a move
         self._stale = []
         self.extra_message = extra_message
+        # (body __type, x-amzn-query-error code: the SDK takes it as the typed code) of the DescribeRepositories not-found answer; None = agreeing
+        self.te2_wire = te2_wire
         self.faults = []       # (operation, predicate(params), kind): 'lost-after', 'lost-before', (status, code)
         self.recorded_untagged = recorded_untagged  # an untagged image reads back without imageTags, as recorded
 
@@ -255,6 +259,11 @@ class FakeEcr:
                     getattr(self, operation)(params)
                     raise botocore.exceptions.ReadTimeoutError(endpoint_url='https://example.invalid/')
         status, answer = getattr(self, operation)(params)
+        if operation == 'DescribeRepositories' and self.te2_wire and status == 400:
+            body_code, header_code = self.te2_wire
+            headers = {'x-amzn-query-error': f'{header_code};Sender'} if header_code else None
+            return aws_response(status, json.dumps({'__type': body_code, 'message': 'synthetic'}).encode(),
+                                extra_headers=headers)
         return aws_response(status, json.dumps(answer).encode())
 
     def error(self, status, code, message='synthetic'):
