@@ -218,6 +218,11 @@ def run_python(program, argv, env, cwd):
 
 def verdict_code(program, receipt=None, code='0', raw=None):
     """The exit status of the Verdict program over a made-up reports folder (None: the file is absent)."""
+    return verdict_run(program, receipt, code, raw)[0]
+
+
+def verdict_run(program, receipt=None, code='0', raw=None):
+    """(exit status, stdout and stderr) of the Verdict program over a made-up reports folder."""
     with tempfile.TemporaryDirectory() as folder:
         reports = Path(folder)
         if code is not None:
@@ -226,7 +231,7 @@ def verdict_code(program, receipt=None, code='0', raw=None):
             (reports / 'receipt.json').write_text(raw, encoding='utf-8')
         elif receipt is not None:
             (reports / 'receipt.json').write_text(json.dumps(receipt), encoding='utf-8')
-        return run_python(program, [str(reports)], RUN, folder)[0]
+        return run_python(program, [str(reports)], RUN, folder)
 
 
 def sanitize_outcome(program, files, env):
@@ -298,6 +303,23 @@ def logic_problems(text):
     for name, arguments in cases.items():
         if verdict_code(verdict, **arguments) == 0:
             found.append(f'the Verdict passes {name}')
+    # a value that is not in its closed list is refused BEFORE the summary and never reproduced in stdout or stderr: both
+    # are published before the sanitizer (Codex A on #35/7677272017)
+    marker = 'RAW-MARKER-9f3a'
+    invalid = {
+        'a gate field that is not valid': broken(members=[dict(first, gates={'SCAN': marker, 'TRUST': 'PASSED'})] + rest),
+        'a gate that is not a text': broken(members=[dict(first, gates={'SCAN': [marker], 'TRUST': 'PASSED'})] + rest),
+        'a gate name that is not valid': broken(members=[dict(first, gates={'SCAN': 'PASSED', marker: 'PASSED'})] + rest),
+        'an evidence field that is not valid': broken(members=[dict(first, evidence=marker)] + rest),
+        'a verdict that is not valid': broken(verdict=marker),
+        'a verdict that is not a text': broken(verdict=[marker]),
+    }
+    for name, receipt in invalid.items():
+        status, output = verdict_run(verdict, receipt)
+        if status == 0:
+            found.append(f'the Verdict passes {name}')
+        if marker in output:
+            found.append(f'the Verdict reproduces {name} in stdout or stderr')
     # the sanitizer replaces what it knows, refuses what it cannot be sure of, and publishes nothing otherwise
     sanitize = embedded(step_named(doc, 'Sanitize the reports')['run'])
     status, out = sanitize_outcome(
@@ -472,7 +494,7 @@ class LogicMutants(unittest.TestCase):
         self.assertTrue(any(fragment in item for item in found), (old, found))
 
     def test_the_verdict_mutants(self):
-        gates = "if member.get('gates') != {'SCAN': 'PASSED', 'TRUST': 'PASSED'} or member.get('evidence') != 'OBSERVED':"
+        gates = "if member['gates'] != {'SCAN': 'PASSED', 'TRUST': 'PASSED'} or member['evidence'] != 'OBSERVED':"
         verdict = "if (code, receipt.get('verdict')) != (0, 'CONFORM'):"
         for old, new, fragment in (
                 (verdict, 'if False:', 'Verdict passes'),
@@ -481,8 +503,8 @@ class LogicMutants(unittest.TestCase):
                 ('if receipt.get(key) != value:', 'if False:', 'another'),
                 ("if {name: item.get('digest') for name, item in found.items()} != digests:", 'if False:', 'member'),
                 ("or member['artifact'] in found:", 'or False:', 'repeated'),
-                (gates, "if member.get('gates') != {'SCAN': 'PASSED', 'TRUST': 'PASSED'}:", 'evidence'),
-                (gates, "if member.get('evidence') != 'OBSERVED':", 'gate'),
+                (gates, "if member['gates'] != {'SCAN': 'PASSED', 'TRUST': 'PASSED'}:", 'evidence'),
+                (gates, "if member['evidence'] != 'OBSERVED':", 'gate'),
                 ("any(seen.get(proof) is not True for proof in ('E1', 'E2', 'E3', 'E4', 'E5', 'E6'))", 'False', 'observed'),
                 ("any(type(runs.get(tool)) is not int or runs[tool] < 1 for tool in ('cosign', 'trivy')):", 'False:', 'run'),
                 ("for proof in ('E1', 'E2', 'E3', 'E4', 'E5', 'E6')) \\\n", "for proof in ('E1', 'E2', 'E3', 'E4', 'E5')) \\\n", 'E6'),
@@ -498,6 +520,15 @@ class LogicMutants(unittest.TestCase):
         self.assertEqual(logic_problems(text), [])
         text = text.replace("if {name: item.get('digest') for name, item in found.items()} != digests:", 'if False:')
         self.assertTrue(any('no member' in item for item in logic_problems(text)))
+
+    def test_the_verdict_mutants_of_the_closed_values(self):
+        for old, new, fragment in (
+                ("if receipt.get('verdict') not in ('CONFORM', 'NOT_CONFORM', 'NOT_CONCLUDED'):", 'if False:', 'reproduces'),
+                ("or any(value not in GATE_VALUES for value in gates.values()) \\\n", "\\\n", 'reproduces'),
+                ("or member.get('evidence') not in ('OBSERVED', 'NOT_OBSERVED'):", ':', 'reproduces'),
+        ):
+            with self.subTest(old=old[:50]):
+                self.refused(old, new, fragment)
 
     def test_the_steps_that_record_a_status_and_the_steps_that_always_run(self):
         ok = '[ "$rc" = 0 ] || {'

@@ -420,11 +420,24 @@ jobs:
               found[member['artifact']] = member
           if {name: item.get('digest') for name, item in found.items()} != digests:
               refuse('the members of the receipt are not exactly the digests of the dispatch')
+          # Every field is validated against a closed list BEFORE anything is printed, and an invalid value is never
+          # echoed: the summary and the error are published before the sanitizer, so a value of the receipt that is not
+          # in its list must not cross that boundary (only the name of the member, already equal to a dispatched one).
+          GATE_VALUES = ('PASSED', 'FAILED', 'CONFLICT', None)
+          if receipt.get('verdict') not in ('CONFORM', 'NOT_CONFORM', 'NOT_CONCLUDED'):
+              refuse('the verdict of the receipt is not a valid value')
           for name in sorted(found):
               member = found[name]
-              print(f'{name} {member["digest"]} TRUST {(member.get("gates") or {}).get("TRUST")} '
-                    f'SCAN {(member.get("gates") or {}).get("SCAN")} evidence {member.get("evidence")}')
-              if member.get('gates') != {'SCAN': 'PASSED', 'TRUST': 'PASSED'} or member.get('evidence') != 'OBSERVED':
+              gates = member.get('gates')
+              if not isinstance(gates, dict) or set(gates) != {'SCAN', 'TRUST'} \
+                      or any(value not in GATE_VALUES for value in gates.values()) \
+                      or member.get('evidence') not in ('OBSERVED', 'NOT_OBSERVED'):
+                  refuse(f'{name} has a gate or an evidence field that is not a valid value')
+          for name in sorted(found):
+              member = found[name]
+              print(f'{name} {member["digest"]} TRUST {member["gates"]["TRUST"]} SCAN {member["gates"]["SCAN"]} '
+                    f'evidence {member["evidence"]}')
+              if member['gates'] != {'SCAN': 'PASSED', 'TRUST': 'PASSED'} or member['evidence'] != 'OBSERVED':
                   refuse(f'{name} is not CONFORM')
               # E-1 to E-6 of the L-20 (CL-14 section 5.3), each observed in the runs of this member, with a run of
               # each tool: a guarantee with no observation is not a conclusion.

@@ -678,6 +678,15 @@ class TestObservations(Steps):
         self.assertEqual(image_digest_seen, [(image.artifact, image.digest)])
 
 
+ISOLATED = '/tmp/verifier-synthetic'
+
+
+def final_seen():
+    """What the spy sees of a run whose final environment is the nominal one (the isolated directory is synthetic)."""
+    return {'final': {'PATH': '/usr/bin:/bin', 'HOME': ISOLATED, 'DOCKER_CONFIG': ISOLATED,
+                      'AWS_EC2_METADATA_DISABLED': 'true'}, 'stdin': True, 'dir': ISOLATED}
+
+
 class FakeConfinement:
     def __init__(self, proven=True):
         self._proven = proven
@@ -686,7 +695,144 @@ class FakeConfinement:
         return self._proven
 
     def wrap(self, argv, environment):
-        return list(argv)
+        return WrapperConfinement().wrap(argv, environment)
+
+
+class WrapperConfinement:
+    """A confinement over the real wrapper form (``wrapper env -i K=V ... tool``), with the hooks a counterproof needs.
+
+    ``rebuild`` False omits the final reconstruction; ``extra`` adds an assignment to it; ``override`` replaces values.
+    The wrapper here is /usr/bin/env alone, so the program runs without privileges.
+    """
+
+    def __init__(self, rebuild=True, extra=None, override=None, drop=()):
+        self.rebuild, self.extra, self.override, self.drop = rebuild, dict(extra or {}), dict(override or {}), drop
+
+    def proven(self):
+        return True
+
+    def wrap(self, argv, environment):
+        if not self.rebuild:
+            return ['/usr/bin/env', *argv]
+        final = {**environment, **self.override, **self.extra}
+        for name in self.drop:
+            final.pop(name, None)
+        return ['/usr/bin/env', '/usr/bin/env', '-i', *(f'{key}={value}' for key, value in final.items()), *argv]
+
+
+class TestFinalEnvironmentBoundary(unittest.TestCase):
+    """Codex A on #35/7677272017: E-2 and E-3 are about the environment the tool gets AFTER the wrapper rebuilds it.
+
+    The recorder used to read the environment of the process that starts the wrapper (the one the transport builds first),
+    which the wrapper replaces. A confinement that omits the rebuild, or rebuilds with another name or another directory,
+    left E-2 and E-3 true and the member CONFORM.
+    """
+
+    def setUp(self):
+        self.entry = load('verifier_conformance_entry')
+        from distroless_factory.adapters.verifier import Tool, ToolCall
+        from distroless_factory.drivers.verifier_tools import SubprocessVerifierTools
+        self.Tool, self.ToolCall, self.Transport = Tool, ToolCall, SubprocessVerifierTools
+        self.recorder = self.entry.ProofRecorder()
+        self.recorder.install()
+        self.addCleanup(self.recorder.uninstall)
+
+    def observe(self, confinement):
+        tools = self.Transport(((self.Tool.COSIGN, ('/bin/echo',)), (self.Tool.TRIVY, ('/bin/echo',))),
+                               confinement=confinement)
+        self.recorder.begin('go1-26', DIGEST)
+        for tool in (self.Tool.COSIGN, self.Tool.TRIVY):
+            tools.run(self.ToolCall(tool, ('hello',), 30))
+        self.recorder.end()
+        return self.recorder.observation('go1-26', DIGEST)
+
+    def test_the_final_environment_of_the_nominal_wrapper_is_observed(self):
+        found = self.observe(WrapperConfinement())
+        self.assertTrue(found['E2'] and found['E3'], found)
+
+    def test_a_confinement_that_omits_the_final_reconstruction_is_not_observed(self):
+        found = self.observe(WrapperConfinement(rebuild=False))
+        self.assertFalse(found['E2'], found)
+        self.assertFalse(found['E3'], found)
+
+    def test_a_name_added_by_the_final_stage_is_not_E3(self):
+        for extra in ({'SYNTHETIC_INTERMEDIATE': '1'}, {'AWS_SESSION_TOKEN': 'x'}, {'TRIVY_PASSWORD': 'x'}):
+            with self.subTest(extra=list(extra)):
+                self.setUp()
+                found = self.observe(WrapperConfinement(extra=extra))
+                self.assertFalse(found['E3'], found)
+
+    def test_a_name_missing_from_the_final_environment_is_not_E3(self):
+        for name in ('PATH', 'HOME', 'DOCKER_CONFIG', 'AWS_EC2_METADATA_DISABLED'):
+            with self.subTest(name=name):
+                self.setUp()
+                found = self.observe(WrapperConfinement(drop=(name,)))
+                self.assertFalse(found['E3'], found)
+
+    def test_a_directory_or_value_that_is_not_the_isolated_one_is_not_E2(self):
+        for override in ({'HOME': '/tmp'}, {'DOCKER_CONFIG': '/tmp'}, {'AWS_EC2_METADATA_DISABLED': 'false'}):
+            with self.subTest(override=list(override)):
+                self.setUp()
+                found = self.observe(WrapperConfinement(override=override))
+                self.assertFalse(found['E2'], found)
+
+    def test_the_values_of_the_final_environment_are_never_kept(self):
+        self.observe(WrapperConfinement())
+        text = repr(self.recorder.runs)
+        self.assertNotIn('verifier-', text)
+        self.assertNotIn('true', text.replace('True', ''))
+
+
+class TestFinalEnvironmentParser(unittest.TestCase):
+    def setUp(self):
+        self.entry = load('verifier_conformance_entry')
+
+    def test_the_assignments_after_the_last_env_i_up_to_the_tool(self):
+        argv = ['sudo', 'unshare', '/usr/bin/env', '-i', 'A=1', 'B=/x y', '/opt/tool', 'C=not-an-env', '--flag']
+        self.assertEqual(self.entry.final_environment(argv), {'A': '1', 'B': '/x y'})
+
+    def test_the_last_reconstruction_wins_never_the_first(self):
+        argv = ['/usr/bin/env', '-i', 'INTERMEDIATE=1', '/usr/bin/env', '-i', 'FINAL=1', '/opt/tool']
+        self.assertEqual(self.entry.final_environment(argv), {'FINAL': '1'})
+        argv = ['/usr/bin/env', '-i', 'FINAL=1', '/opt/tool', '/usr/bin/env', '-i', 'OTHER=2', 'x']
+        self.assertEqual(self.entry.final_environment(argv), {'OTHER': '2'})
+
+    def test_no_reconstruction_has_no_final_environment(self):
+        for argv in (['/opt/tool', 'hello'], [], ['/usr/bin/env', '/opt/tool'], ['env', '-i', 'A=1', 'tool'], ['-i']):
+            with self.subTest(argv=argv):
+                self.assertIsNone(self.entry.final_environment(argv))
+        self.assertEqual(self.entry.final_environment(['/usr/bin/env', '-i', '/opt/tool']), {})   # an empty environment
+
+    def test_a_token_that_is_not_a_name_ends_the_assignments(self):
+        argv = ['/usr/bin/env', '-i', 'A=1', 'B-C=2', 'D=3', '/opt/tool']
+        self.assertEqual(self.entry.final_environment(argv), {'A': '1'})
+        self.assertEqual(self.entry.final_environment(['/usr/bin/env', '-i', '=1', 'A=2', '/opt/tool']), {})
+
+
+class TestProofRecorderEdges(unittest.TestCase):
+    def setUp(self):
+        self.entry = load('verifier_conformance_entry')
+        from distroless_factory.adapters.verifier import Tool
+        self.Tool = Tool
+
+    def observed(self, **change):
+        recorder = self.entry.ProofRecorder()
+        recorder.begin('go1-26', DIGEST)
+        seen = final_seen()
+        seen.update({key: value for key, value in change.items() if key in ('stdin', 'dir')})
+        if 'final' in change:
+            seen['final'] = change['final']
+        completion = SimpleNamespace(secret_never_written=True, isolated_untouched=True, registry_contact_confined=True,
+                                     stdout=b'', stderr=b'')
+        recorder.record(SimpleNamespace(tool=self.Tool.COSIGN, secrets=()), completion, seen)
+        return recorder.observation('go1-26', DIGEST)
+
+    def test_an_empty_path_is_not_E2_and_a_directory_without_the_prefix_is_not_E2(self):
+        self.assertTrue(self.observed()['E2'])
+        self.assertFalse(self.observed(final={**final_seen()['final'], 'PATH': ''})['E2'])
+        elsewhere = '/tmp/not-an-isolated-directory'
+        self.assertFalse(self.observed(dir=elsewhere, final={**final_seen()['final'], 'HOME': elsewhere,
+                                                             'DOCKER_CONFIG': elsewhere})['E2'])
 
 
 class TestProofRecorder(unittest.TestCase):
@@ -731,7 +877,7 @@ class TestProofRecorder(unittest.TestCase):
         self.recorder.begin('go1-26', DIGEST)
         self.transport().run(self.ToolCall(self.Tool.COSIGN, ('hello',), 30))
         self.assertTrue(self.recorder.runs[('go1-26', DIGEST)][0]['E3'])
-        self.assertNotIn('names', repr(self.recorder.runs))
+        self.assertNotIn('PATH', repr(self.recorder.runs))
 
     def test_an_environment_with_another_name_is_not_E3(self):
         self.recorder.install()
@@ -740,20 +886,20 @@ class TestProofRecorder(unittest.TestCase):
         completion = SimpleNamespace(secret_never_written=True, isolated_untouched=True, registry_contact_confined=True,
                                      stdout=b'', stderr=b'')
         call = SimpleNamespace(tool=self.Tool.COSIGN, secrets=())
-        recorder.record(call, completion, {'names': frozenset({'PATH', 'HOME', 'AWS_SESSION_TOKEN'}), 'stdin': True,
-                                           'cwd': True})
+        recorder.record(call, completion, {**final_seen(), 'final': {**final_seen()['final'], 'AWS_SESSION_TOKEN': 'x'}})
         self.assertFalse(recorder.observation('go1-26', DIGEST)['E3'])
 
     def test_each_proof_false_in_the_completion_is_false_in_the_observation(self):
         self.recorder.begin('go1-26', DIGEST)
         good = dict(secret_never_written=True, isolated_untouched=True, registry_contact_confined=True, stdout=b'', stderr=b'')
-        seen = {'names': frozenset({'PATH', 'HOME'}), 'stdin': True, 'cwd': True}
+        seen = final_seen()
         call = SimpleNamespace(tool=self.Tool.TRIVY, secrets=())
         for proof, change, seen_change in (
                 ('E1', {'secret_never_written': False}, {}), ('E2', {'isolated_untouched': False}, {}),
-                ('E2', {}, {'stdin': False}), ('E2', {}, {'cwd': False}), ('E4', {'stdout': b'AKIAABCDEFGHIJKLMNOP'}, {}),
+                ('E2', {}, {'stdin': False}), ('E2', {}, {'dir': '/tmp'}), ('E2', {}, {'dir': None}),
+                ('E2', {}, {'final': None}), ('E4', {'stdout': b'AKIAABCDEFGHIJKLMNOP'}, {}),
                 ('E4', {'stderr': b'X-Amz-Signature=abc'}, {}), ('E5', {'registry_contact_confined': False}, {}),
-                ('E3', {}, {'names': None}), ('E3', {}, {'names': frozenset({'HOME'})})):
+                ('E3', {}, {'final': None}), ('E3', {}, {'final': {'HOME': ISOLATED}})):
             with self.subTest(proof=proof, change=change, seen=seen_change):
                 recorder = self.entry.ProofRecorder()
                 recorder.begin('go1-26', DIGEST)
@@ -768,7 +914,7 @@ class TestProofRecorder(unittest.TestCase):
         recorder = self.entry.ProofRecorder()
         recorder.begin('go1-26', DIGEST)
         good = dict(secret_never_written=True, isolated_untouched=True, registry_contact_confined=True, stdout=b'', stderr=b'')
-        seen = {'names': frozenset({'PATH', 'HOME'}), 'stdin': True, 'cwd': True}
+        seen = final_seen()
         call = SimpleNamespace(tool=self.Tool.COSIGN, secrets=())
         recorder.record(call, SimpleNamespace(**good), seen)
         recorder.record(call, SimpleNamespace(**{**good, 'registry_contact_confined': False}), seen)

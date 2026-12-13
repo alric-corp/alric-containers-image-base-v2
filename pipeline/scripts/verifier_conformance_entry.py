@@ -372,6 +372,26 @@ SECRET_PATTERN = re.compile(
 PROOFS = ('E1', 'E2', 'E3', 'E4', 'E5')
 
 
+def final_environment(argv):
+    """The environment the tool gets: the ``K=V`` after the LAST ``/usr/bin/env -i`` of its command, or None without one.
+
+    The transport builds an environment for the process that starts the wrapper, and the wrapper (``sudo``, ``unshare``,
+    ``setpriv``) discards it; ``env -i K=V ...`` after the drop of uid is what the tool really gets (CL-14 E-2 and E-3).
+    A command with no such reconstruction has no observable final environment, so nothing is observed.
+    """
+    argv = list(argv)
+    for index in range(len(argv) - 2, -1, -1):
+        if argv[index] == '/usr/bin/env' and argv[index + 1] == '-i':
+            found = {}
+            for item in argv[index + 2:]:
+                name, separator, value = item.partition('=')
+                if not separator or not name.isidentifier() or item.startswith('/'):
+                    break
+                found[name] = value
+            return found
+    return None
+
+
 class ProofRecorder:
     """Observes, while the verifier runs, what each run of a tool showed of the guarantees E-1 to E-5 of the L-20.
 
@@ -380,10 +400,11 @@ class ProofRecorder:
     the call and to the member by the digest:
 
     - E-1 no secret persisted: the run held no secret and the transport reported ``secret_never_written``;
-    - E-2 isolated environment: the isolated directory was sealed and unchanged, the standard input was /dev/null and the
-      working directory was the isolated one;
-    - E-3 no inherited variable: the names of the environment the child got are inside the closed set of the transport,
-      so no credential, token or variable of this process reached it (only names are kept, never values);
+    - E-2 isolated environment: the isolated directory was sealed and unchanged, the standard input was /dev/null, the
+      working directory was the isolated one, and the FINAL environment (the ``env -i`` the wrapper runs after the drop of
+      uid) has HOME and DOCKER_CONFIG in that directory and the metadata service off;
+    - E-3 no inherited variable: the names of that final environment are exactly the closed set of the transport, so no
+      credential, token or variable of this process or of an intermediate stage reached the tool (values are never kept);
     - E-4 protected logs: the output of the run was scanned for the shape of a secret and was never kept;
     - E-5 no contact outside the registry: the transport reported ``registry_contact_confined`` from the proven namespace.
     E-6 (fail safe) is the call itself: concluded, with no cause of indeterminacy and the evidence observed (``judge``).
@@ -409,12 +430,17 @@ class ProofRecorder:
     def record(self, call, completion, seen):
         if self._key is None:
             return
-        names = seen.get('names')
+        final, isolated = seen.get('final'), seen.get('dir')
+        directory = isinstance(isolated, str) and isolated != os.getcwd() and Path(isolated).name.startswith('verifier-')
         self.runs[self._key].append({
             'tool': call.tool.value,
             'E1': completion.secret_never_written is True and not call.secrets,
-            'E2': completion.isolated_untouched is True and seen.get('stdin') is True and seen.get('cwd') is True,
-            'E3': names is not None and names <= CLOSED_ENVIRONMENT and {'PATH', 'HOME'} <= names,
+            # E-2 and E-3 are about the environment the tool gets AFTER the wrapper rebuilt it (``env -i K=V ...`` after the
+            # drop of uid), read from the final argv, never from the environment of the process that starts the wrapper.
+            'E2': completion.isolated_untouched is True and seen.get('stdin') is True and directory
+            and final is not None and final.get('HOME') == isolated and final.get('DOCKER_CONFIG') == isolated
+            and final.get('AWS_EC2_METADATA_DISABLED') == 'true' and bool(final.get('PATH')),
+            'E3': final is not None and frozenset(final) == CLOSED_ENVIRONMENT,
             'E4': SECRET_PATTERN.search(completion.stdout) is None and SECRET_PATTERN.search(completion.stderr) is None,
             'E5': completion.registry_contact_confined is True})
 
@@ -436,10 +462,9 @@ class ProofRecorder:
             real = subprocess.run
 
             def spy(argv, *args, **kwargs):
-                env, cwd = kwargs.get('env'), kwargs.get('cwd')
-                seen['names'] = frozenset(env) if isinstance(env, dict) else None
+                seen['final'] = final_environment(argv)
                 seen['stdin'] = kwargs.get('stdin') is subprocess.DEVNULL
-                seen['cwd'] = isinstance(cwd, str) and cwd != os.getcwd() and Path(cwd).name.startswith('verifier-')
+                seen['dir'] = kwargs.get('cwd')
                 return real(argv, *args, **kwargs)
             subprocess.run = spy
             try:
