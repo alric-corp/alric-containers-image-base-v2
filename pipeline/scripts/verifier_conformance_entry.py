@@ -361,7 +361,104 @@ def observed(evidence):
     return isinstance(evidence.get('scan'), dict)
 
 
-def judge(release, report):
+# The environment the tool transport builds for a child (drivers/verifier_tools.py): nothing else may reach a child.
+# shortcut: a copy of that closed set, so a change of the driver turns E-3 false (NOT_CONCLUDED) until this is updated.
+CLOSED_ENVIRONMENT = frozenset({'PATH', 'HOME', 'DOCKER_CONFIG', 'AWS_EC2_METADATA_DISABLED'})
+# What must not appear in the output of a tool kept for the receipt: a key, a session token, a pre-signed URL, a JWT, a
+# private key. The output itself is never kept; only whether this pattern was seen.
+SECRET_PATTERN = re.compile(
+    rb'AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|aws_secret_access_key|aws_session_token|X-Amz-(?:Signature|Security-Token)'
+    rb'|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.|Bearer\s+\S+|-----BEGIN [A-Z ]*PRIVATE KEY', re.IGNORECASE)
+PROOFS = ('E1', 'E2', 'E3', 'E4', 'E5')
+
+
+class ProofRecorder:
+    """Observes, while the verifier runs, what each run of a tool showed of the guarantees E-1 to E-5 of the L-20.
+
+    The verifier port gives back gates and a call record, not the proofs of each tool run (CL-14 sections 5.3 and 5.4:
+    each is a separate requirement, with its own verification). This records them from the execution itself, bound to
+    the call and to the member by the digest:
+
+    - E-1 no secret persisted: the run held no secret and the transport reported ``secret_never_written``;
+    - E-2 isolated environment: the isolated directory was sealed and unchanged, the standard input was /dev/null and the
+      working directory was the isolated one;
+    - E-3 no inherited variable: the names of the environment the child got are inside the closed set of the transport,
+      so no credential, token or variable of this process reached it (only names are kept, never values);
+    - E-4 protected logs: the output of the run was scanned for the shape of a secret and was never kept;
+    - E-5 no contact outside the registry: the transport reported ``registry_contact_confined`` from the proven namespace.
+    E-6 (fail safe) is the call itself: concluded, with no cause of indeterminacy and the evidence observed (``judge``).
+    A run that ended in an error leaves no record, so the member lacks a run and is not observed.
+
+    It wraps ``SubprocessVerifierTools.run`` for the time of the verification and puts it back after. What it does not
+    cover: another transport (a stand-in is not observed), a process that does not go through that method, and the
+    word of the transport about the namespace, which the workflow proves apart (the isolation file).
+    """
+
+    def __init__(self):
+        self.runs = {}
+        self._key = None
+        self._restore = None
+
+    def begin(self, artifact, digest):
+        self._key = (artifact, digest)
+        self.runs.setdefault(self._key, [])
+
+    def end(self):
+        self._key = None
+
+    def record(self, call, completion, seen):
+        if self._key is None:
+            return
+        names = seen.get('names')
+        self.runs[self._key].append({
+            'tool': call.tool.value,
+            'E1': completion.secret_never_written is True and not call.secrets,
+            'E2': completion.isolated_untouched is True and seen.get('stdin') is True and seen.get('cwd') is True,
+            'E3': names is not None and names <= CLOSED_ENVIRONMENT and {'PATH', 'HOME'} <= names,
+            'E4': SECRET_PATTERN.search(completion.stdout) is None and SECRET_PATTERN.search(completion.stderr) is None,
+            'E5': completion.registry_contact_confined is True})
+
+    def observation(self, artifact, digest):
+        """E-1 to E-5 of one member, true only when every run of it showed the guarantee, and the runs by tool."""
+        runs = self.runs.get((artifact, digest), [])
+        found = {name: bool(runs) and all(run[name] for run in runs) for name in PROOFS}
+        found['runs'] = {tool: sum(1 for run in runs if run['tool'] == tool) for tool in ('cosign', 'trivy')}
+        return found
+
+    def install(self):
+        import subprocess
+        from distroless_factory.drivers import verifier_tools
+        cls = verifier_tools.SubprocessVerifierTools
+        original, recorder = cls.run, self
+
+        def run(tools, call):
+            seen = {}
+            real = subprocess.run
+
+            def spy(argv, *args, **kwargs):
+                env, cwd = kwargs.get('env'), kwargs.get('cwd')
+                seen['names'] = frozenset(env) if isinstance(env, dict) else None
+                seen['stdin'] = kwargs.get('stdin') is subprocess.DEVNULL
+                seen['cwd'] = isinstance(cwd, str) and cwd != os.getcwd() and Path(cwd).name.startswith('verifier-')
+                return real(argv, *args, **kwargs)
+            subprocess.run = spy
+            try:
+                completion = original(tools, call)
+            finally:
+                subprocess.run = real
+            recorder.record(call, completion, seen)
+            return completion
+        cls.run = run
+        self._restore = (cls, original)
+
+    def uninstall(self):
+        if self._restore is not None:
+            cls, original = self._restore
+            cls.run = original
+            self._restore = None
+
+
+def judge(release, report, recorder=None):
     """(verdict, members) of the verifier calls.
 
     A member is conform only with TRUST and SCAN PASSED on its exact digest AND the evidence of the call that gave
@@ -389,9 +486,16 @@ def judge(release, report):
         # a gate shows its status only when every call agrees; a conflict is shown as such
         gates = {gate: (None if not statuses else statuses[0] if len(set(statuses)) == 1 else 'CONFLICT')
                  for gate, statuses in given.items()}
-        seen = proof.get(key, False)
+        # E-6 is the call itself: one call, both gates present, evidence observed. E-1 to E-5 come from the runs of the
+        # tools of this member, observed during the call (``ProofRecorder``); without a recorder nothing is observed.
+        e6 = proof.get(key, False) and count.get(key, 0) == 1 and all(given.values())
+        observations = recorder.observation(*key) if recorder is not None else {
+            **{name: False for name in PROOFS}, 'runs': {'cosign': 0, 'trivy': 0}}
+        observations = {**observations, 'E6': e6}
+        seen = e6 and all(observations[name] for name in PROOFS + ('E6',)) \
+            and observations['runs']['cosign'] >= 1 and observations['runs']['trivy'] >= 1
         members.append({'artifact': image.artifact, 'digest': image.digest, 'gates': gates,
-                        'evidence': 'OBSERVED' if seen else 'NOT_OBSERVED'})
+                        'evidence': 'OBSERVED' if seen else 'NOT_OBSERVED', 'observations': observations})
         statuses = [status for values in given.values() for status in values]
         if any(not values for values in given.values()):
             verdict = max(verdict, NOT_CONCLUDED)
@@ -402,7 +506,7 @@ def judge(release, report):
     return verdict, members
 
 
-def step_verify(args, *, compose, guard_installer=install_guard):
+def step_verify(args, *, compose, guard_installer=install_guard, recorder=None):
     from distroless_factory.composition import Command, Invocation
     from distroless_factory.adapters.verifier_report import VerifierEvidenceError
     from distroless_factory.lifecycle.identity import OperationId
@@ -422,14 +526,22 @@ def step_verify(args, *, compose, guard_installer=install_guard):
     # CL-09 section 9.9, item 4: the log accepts only the images of the plan it was given.
     composed.verifier_log.deliver_plan(SimpleNamespace(op_id=OperationId.parse(args.op_id), release=release))
     ended = None
-    for image in release.images:
-        try:
-            composed.ports.verifier.verify(composed.configuration.environment, release.ref.producer, image)
-        except (PortError, VerifierEvidenceError) as error:
-            ended = type(error).__name__
-            break
+    recorder = ProofRecorder() if recorder is None else recorder
+    recorder.install()
+    try:
+        for image in release.images:
+            recorder.begin(image.artifact, image.digest)
+            try:
+                composed.ports.verifier.verify(composed.configuration.environment, release.ref.producer, image)
+            except (PortError, VerifierEvidenceError) as error:
+                ended = type(error).__name__
+                break
+            finally:
+                recorder.end()
+    finally:
+        recorder.uninstall()
     report = composed.verifier_log.report()
-    verdict, members = judge(release, report)
+    verdict, members = judge(release, report, recorder)
     if ended is not None:
         verdict = max(verdict, NOT_CONCLUDED)
     document = common_document(RECEIPT, args, digests)
@@ -463,7 +575,7 @@ def parser():
     return top
 
 
-def main(argv=None, *, compose=None, prefetch_main=None, guard_installer=install_guard):
+def main(argv=None, *, compose=None, prefetch_main=None, guard_installer=install_guard, recorder=None):
     args = parser().parse_args(argv)
     try:
         if not OPERATION.fullmatch(args.op_id):
@@ -474,6 +586,8 @@ def main(argv=None, *, compose=None, prefetch_main=None, guard_installer=install
             from distroless_factory.composition import compose as real_compose
             compose = real_compose
         step = step_ready if args.step == 'ready' else step_verify
+        if step is step_verify:
+            return step(args, compose=compose, guard_installer=guard_installer, recorder=recorder)
         return step(args, compose=compose, guard_installer=guard_installer)
     except Refused as error:
         sys.stderr.write(f'refused: {error}\n')

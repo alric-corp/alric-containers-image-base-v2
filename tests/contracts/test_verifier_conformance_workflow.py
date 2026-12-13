@@ -199,7 +199,9 @@ def embedded(run):
 
 def good_receipt():
     members = [{'artifact': pair.split('=')[0], 'digest': pair.split('=')[1],
-                'gates': {'SCAN': 'PASSED', 'TRUST': 'PASSED'}, 'evidence': 'OBSERVED'}
+                'gates': {'SCAN': 'PASSED', 'TRUST': 'PASSED'}, 'evidence': 'OBSERVED',
+                'observations': {'E1': True, 'E2': True, 'E3': True, 'E4': True, 'E5': True, 'E6': True,
+                                 'runs': {'cosign': 1, 'trivy': 2}}}
                for pair in RUN['DISPATCH_DIGESTS'].split(' ')]
     return {'record': 'verifier-conformance-receipt', 'schema_version': 1, 'sha': RUN['DISPATCH_SHA'],
             'config_sha256': RUN['DISPATCH_CONFIG_SHA256'], 'release': RUN['DISPATCH_RELEASE'],
@@ -283,7 +285,16 @@ def logic_problems(text):
             members=[dict(first, gates={'SCAN': 'CONFLICT', 'TRUST': 'PASSED'})] + rest)),
         'a member whose evidence was not observed': dict(receipt=broken(
             members=[dict(first, evidence='NOT_OBSERVED')] + rest)),
+        'a member with no observations': dict(receipt=broken(
+            members=[{key: value for key, value in first.items() if key != 'observations'}] + rest)),
+        'a member with a run of no tool': dict(receipt=broken(members=[dict(first, observations=dict(
+            first['observations'], runs={'cosign': 0, 'trivy': 1}))] + rest)),
+        'a member with a run of the other tool absent': dict(receipt=broken(members=[dict(first, observations=dict(
+            first['observations'], runs={'cosign': 1}))] + rest)),
     }
+    for proof in ('E1', 'E2', 'E3', 'E4', 'E5', 'E6'):
+        cases[f'a member whose {proof} was not observed'] = dict(receipt=broken(members=[dict(first, observations=dict(
+            first['observations'], **{proof: False}))] + rest))
     for name, arguments in cases.items():
         if verdict_code(verdict, **arguments) == 0:
             found.append(f'the Verdict passes {name}')
@@ -472,6 +483,9 @@ class LogicMutants(unittest.TestCase):
                 ("or member['artifact'] in found:", 'or False:', 'repeated'),
                 (gates, "if member.get('gates') != {'SCAN': 'PASSED', 'TRUST': 'PASSED'}:", 'evidence'),
                 (gates, "if member.get('evidence') != 'OBSERVED':", 'gate'),
+                ("any(seen.get(proof) is not True for proof in ('E1', 'E2', 'E3', 'E4', 'E5', 'E6'))", 'False', 'observed'),
+                ("any(type(runs.get(tool)) is not int or runs[tool] < 1 for tool in ('cosign', 'trivy')):", 'False:', 'run'),
+                ("for proof in ('E1', 'E2', 'E3', 'E4', 'E5', 'E6')) \\\n", "for proof in ('E1', 'E2', 'E3', 'E4', 'E5')) \\\n", 'E6'),
                 ("code = int((reports / 'c3-verify.exit').read_text().strip())", 'code = 0', 'exit status'),
         ):
             with self.subTest(old=old[:50], new=new[:30]):

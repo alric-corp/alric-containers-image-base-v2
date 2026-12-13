@@ -426,6 +426,13 @@ jobs:
                     f'SCAN {(member.get("gates") or {}).get("SCAN")} evidence {member.get("evidence")}')
               if member.get('gates') != {'SCAN': 'PASSED', 'TRUST': 'PASSED'} or member.get('evidence') != 'OBSERVED':
                   refuse(f'{name} is not CONFORM')
+              # E-1 to E-6 of the L-20 (CL-14 section 5.3), each observed in the runs of this member, with a run of
+              # each tool: a guarantee with no observation is not a conclusion.
+              seen = member.get('observations')
+              runs = seen.get('runs') if isinstance(seen, dict) else None
+              if not isinstance(runs, dict) or any(seen.get(proof) is not True for proof in ('E1', 'E2', 'E3', 'E4', 'E5', 'E6')) \
+                      or any(type(runs.get(tool)) is not int or runs[tool] < 1 for tool in ('cosign', 'trivy')):
+                  refuse(f'{name} has no observation of E-1 to E-6')
           if (code, receipt.get('verdict')) != (0, 'CONFORM'):
               refuse(f'{receipt.get("verdict")} (exit {code})')
           print(f'verifier conformance of {env["DISPATCH_RELEASE"]}: CONFORM, {len(members)} member(s)')

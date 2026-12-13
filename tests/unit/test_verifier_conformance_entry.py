@@ -206,6 +206,32 @@ class FakeGuard:
         self.keys.append(key)
 
 
+class FakeRecorder:
+    """What the verify step asks of a recorder: what it saw of each member, E-1 to E-5 and the runs by tool."""
+
+    def __init__(self):
+        self.installed = self.uninstalled = 0
+        self.began = []
+        self.bad = {}          # (artifact, name) -> False
+        self.runs = {'cosign': 1, 'trivy': 1}
+
+    def install(self):
+        self.installed += 1
+
+    def uninstall(self):
+        self.uninstalled += 1
+
+    def begin(self, artifact, digest):
+        self.began.append((artifact, digest))
+
+    def end(self):
+        pass
+
+    def observation(self, artifact, digest):
+        found = {name: self.bad.get((artifact, name), True) for name in ('E1', 'E2', 'E3', 'E4', 'E5')}
+        return {**found, 'runs': dict(self.runs)}
+
+
 def good_evidence():
     return {'cause': None, 'cosign': {'executed': 'v3.1.3', 'pinned': 'v3.1.3', 'source': 'RUNNING_TOOL'},
             'trivy': {'executed': '0.76.2', 'pinned': '0.76.2', 'source': 'RUNNING_TOOL'},
@@ -226,6 +252,7 @@ class World:
         self.registered = SimpleNamespace(release=self.release)
         self.verified, self.gate_status = [], {}
         self.after = None
+        self.recorder = FakeRecorder()
         self.evidence = good_evidence
         self.channel = 'PROVIDED'
         self.config_sha256_seen = None
@@ -304,7 +331,7 @@ class World:
         err = io.StringIO()
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
             self.code = self.entry.main(argv, compose=self.compose, guard_installer=guard_installer,
-                                        prefetch_main=getattr(self, 'prefetch_main', None))
+                                        prefetch_main=getattr(self, 'prefetch_main', None), recorder=self.recorder)
         self.stderr = err.getvalue()
         return self.code
 
@@ -589,6 +616,177 @@ class TestVerdict(Steps):
             self.assertNotIn(forbidden, text)
 
 
+class TestObservations(Steps):
+    """Codex A on #35/7665810004: CONFORM needs E-1 to E-6 observed for the call and the member, by digest."""
+
+    def not_concluded(self, mutate):
+        mutate(self.world.recorder)
+        code, out = self.verify(self.ready())
+        document = json.loads(out.read_text())
+        # TRUST and SCAN stay PASSED and the evidence stays observed: only an observation of E-1 to E-6 changes
+        self.assertEqual({tuple(member['gates'].values()) for member in document['members']}, {('PASSED', 'PASSED')})
+        self.assertEqual((code, document['verdict']), (3, 'NOT_CONCLUDED'))
+        return document
+
+    def test_a_conform_receipt_carries_the_six_observations_of_every_member(self):
+        code, out = self.verify(self.ready())
+        document = json.loads(out.read_text())
+        self.assertEqual(code, 0)
+        for member in document['members']:
+            self.assertEqual({name: member['observations'][name] for name in ('E1', 'E2', 'E3', 'E4', 'E5', 'E6')},
+                             dict.fromkeys(('E1', 'E2', 'E3', 'E4', 'E5', 'E6'), True))
+            self.assertEqual(member['observations']['runs'], {'cosign': 1, 'trivy': 1})
+        self.assertEqual((self.world.recorder.installed, self.world.recorder.uninstalled), (1, 1))
+        self.assertEqual(sorted(self.world.recorder.began), sorted(self.world.digests.items()))
+
+    def test_each_guarantee_without_its_observation_is_not_concluded(self):
+        name = sorted(self.world.digests)[0]
+        for proof in ('E1', 'E2', 'E3', 'E4', 'E5'):
+            with self.subTest(proof=proof):
+                self.setUp()
+                document = self.not_concluded(lambda recorder: recorder.bad.update({(name, proof): False}))
+                member = [item for item in document['members'] if item['artifact'] == name][0]
+                self.assertEqual((member['evidence'], member['observations'][proof]), ('NOT_OBSERVED', False))
+
+    def test_no_run_of_a_tool_is_no_observation(self):
+        for runs in ({'cosign': 0, 'trivy': 1}, {'cosign': 1, 'trivy': 0}, {'cosign': 0, 'trivy': 0}):
+            with self.subTest(runs=runs):
+                self.setUp()
+                self.not_concluded(lambda recorder: recorder.runs.update(runs))
+
+    def test_without_a_recorder_nothing_is_observed(self):
+        release = SimpleNamespace(images=(self.world.release.images[0],))
+        image = release.images[0]
+        call = {'image': {'artifact': image.artifact, 'digest': image.digest}, 'evidence': good_evidence(),
+                'gates': [{'gate': 'TRUST', 'status': 'PASSED'}, {'gate': 'SCAN', 'status': 'PASSED'}]}
+        verdict, members = self.entry.judge(release, {'channel': 'PROVIDED', 'calls': [call]})
+        self.assertEqual((verdict, members[0]['evidence']), (3, 'NOT_OBSERVED'))
+
+    def test_an_observation_of_another_digest_does_not_cover_the_member(self):
+        recorder = FakeRecorder()
+        recorder.observation = lambda artifact, digest: {**dict.fromkeys(('E1', 'E2', 'E3', 'E4', 'E5'), digest != DIGEST),
+                                                         'runs': {'cosign': 1, 'trivy': 1}}
+        release = SimpleNamespace(images=(self.world.release.images[0],))
+        image = release.images[0]
+        call = {'image': {'artifact': image.artifact, 'digest': image.digest}, 'evidence': good_evidence(),
+                'gates': [{'gate': 'TRUST', 'status': 'PASSED'}, {'gate': 'SCAN', 'status': 'PASSED'}]}
+        self.assertEqual(self.entry.judge(release, {'channel': 'PROVIDED', 'calls': [call]}, recorder)[0], 0)
+        image_digest_seen = []
+        recorder.observation = lambda artifact, digest: image_digest_seen.append((artifact, digest)) or {
+            **dict.fromkeys(('E1', 'E2', 'E3', 'E4', 'E5'), True), 'runs': {'cosign': 1, 'trivy': 1}}
+        self.entry.judge(release, {'channel': 'PROVIDED', 'calls': [call]}, recorder)
+        self.assertEqual(image_digest_seen, [(image.artifact, image.digest)])
+
+
+class FakeConfinement:
+    def __init__(self, proven=True):
+        self._proven = proven
+
+    def proven(self):
+        return self._proven
+
+    def wrap(self, argv, environment):
+        return list(argv)
+
+
+class TestProofRecorder(unittest.TestCase):
+    """The recorder over the REAL tool transport, with a stand-in confinement and harmless programs."""
+
+    def setUp(self):
+        self.entry = load('verifier_conformance_entry')
+        from distroless_factory.adapters.verifier import Tool, ToolCall
+        from distroless_factory.drivers.verifier_tools import SubprocessVerifierTools
+        self.Tool, self.ToolCall, self.Transport = Tool, ToolCall, SubprocessVerifierTools
+        self.original = SubprocessVerifierTools.run
+        self.recorder = self.entry.ProofRecorder()
+
+    def tearDown(self):
+        self.recorder.uninstall()
+        self.assertIs(self.Transport.run, self.original)
+
+    def transport(self, confinement=None, program='/bin/echo'):
+        return self.Transport(((self.Tool.COSIGN, (program,)), (self.Tool.TRIVY, (program,))),
+                              confinement=FakeConfinement() if confinement is None else confinement)
+
+    def test_a_run_of_each_tool_shows_the_five_guarantees_bound_to_the_member(self):
+        self.recorder.install()
+        tools = self.transport()
+        self.recorder.begin('go1-26', DIGEST)
+        for tool in (self.Tool.COSIGN, self.Tool.TRIVY, self.Tool.TRIVY):
+            tools.run(self.ToolCall(tool, ('hello',), 30))
+        self.recorder.end()
+        found = self.recorder.observation('go1-26', DIGEST)
+        self.assertEqual(found, {'E1': True, 'E2': True, 'E3': True, 'E4': True, 'E5': True,
+                                 'runs': {'cosign': 1, 'trivy': 2}})
+        self.assertEqual(self.recorder.observation('go1-26', 'sha256:' + '1' * 64)['runs'], {'cosign': 0, 'trivy': 0})
+        self.assertFalse(any(self.recorder.observation('go1-26', 'sha256:' + '1' * 64)[name] for name in self.entry.PROOFS))
+
+    def test_a_run_outside_a_member_is_not_recorded(self):
+        self.recorder.install()
+        self.transport().run(self.ToolCall(self.Tool.COSIGN, ('hello',), 30))
+        self.assertEqual(self.recorder.runs, {})
+
+    def test_the_environment_of_the_child_is_observed_by_name_and_never_kept(self):
+        self.recorder.install()
+        self.recorder.begin('go1-26', DIGEST)
+        self.transport().run(self.ToolCall(self.Tool.COSIGN, ('hello',), 30))
+        self.assertTrue(self.recorder.runs[('go1-26', DIGEST)][0]['E3'])
+        self.assertNotIn('names', repr(self.recorder.runs))
+
+    def test_an_environment_with_another_name_is_not_E3(self):
+        self.recorder.install()
+        self.recorder.begin('go1-26', DIGEST)
+        recorder = self.recorder
+        completion = SimpleNamespace(secret_never_written=True, isolated_untouched=True, registry_contact_confined=True,
+                                     stdout=b'', stderr=b'')
+        call = SimpleNamespace(tool=self.Tool.COSIGN, secrets=())
+        recorder.record(call, completion, {'names': frozenset({'PATH', 'HOME', 'AWS_SESSION_TOKEN'}), 'stdin': True,
+                                           'cwd': True})
+        self.assertFalse(recorder.observation('go1-26', DIGEST)['E3'])
+
+    def test_each_proof_false_in_the_completion_is_false_in_the_observation(self):
+        self.recorder.begin('go1-26', DIGEST)
+        good = dict(secret_never_written=True, isolated_untouched=True, registry_contact_confined=True, stdout=b'', stderr=b'')
+        seen = {'names': frozenset({'PATH', 'HOME'}), 'stdin': True, 'cwd': True}
+        call = SimpleNamespace(tool=self.Tool.TRIVY, secrets=())
+        for proof, change, seen_change in (
+                ('E1', {'secret_never_written': False}, {}), ('E2', {'isolated_untouched': False}, {}),
+                ('E2', {}, {'stdin': False}), ('E2', {}, {'cwd': False}), ('E4', {'stdout': b'AKIAABCDEFGHIJKLMNOP'}, {}),
+                ('E4', {'stderr': b'X-Amz-Signature=abc'}, {}), ('E5', {'registry_contact_confined': False}, {}),
+                ('E3', {}, {'names': None}), ('E3', {}, {'names': frozenset({'HOME'})})):
+            with self.subTest(proof=proof, change=change, seen=seen_change):
+                recorder = self.entry.ProofRecorder()
+                recorder.begin('go1-26', DIGEST)
+                recorder.record(call, SimpleNamespace(**{**good, **change}), {**seen, **seen_change})
+                self.assertFalse(recorder.observation('go1-26', DIGEST)[proof])
+        recorder = self.entry.ProofRecorder()
+        recorder.begin('go1-26', DIGEST)
+        recorder.record(SimpleNamespace(tool=self.Tool.TRIVY, secrets=('x',)), SimpleNamespace(**good), seen)
+        self.assertFalse(recorder.observation('go1-26', DIGEST)['E1'])    # a run that held a secret
+
+    def test_one_run_that_fails_a_proof_spoils_the_member(self):
+        recorder = self.entry.ProofRecorder()
+        recorder.begin('go1-26', DIGEST)
+        good = dict(secret_never_written=True, isolated_untouched=True, registry_contact_confined=True, stdout=b'', stderr=b'')
+        seen = {'names': frozenset({'PATH', 'HOME'}), 'stdin': True, 'cwd': True}
+        call = SimpleNamespace(tool=self.Tool.COSIGN, secrets=())
+        recorder.record(call, SimpleNamespace(**good), seen)
+        recorder.record(call, SimpleNamespace(**{**good, 'registry_contact_confined': False}), seen)
+        self.assertFalse(recorder.observation('go1-26', DIGEST)['E5'])
+        self.assertTrue(recorder.observation('go1-26', DIGEST)['E1'])
+
+    def test_a_run_that_ends_in_an_error_leaves_no_record_and_the_transport_is_put_back(self):
+        self.recorder.install()
+        self.recorder.begin('go1-26', DIGEST)
+        tools = self.transport(confinement=FakeConfinement(proven=False))
+        with self.assertRaises(Exception):
+            tools.run(self.ToolCall(self.Tool.COSIGN, ('hello',), 30))
+        self.assertEqual(self.recorder.runs[('go1-26', DIGEST)], [])
+        self.assertFalse(any(self.recorder.observation('go1-26', DIGEST)[name] for name in self.entry.PROOFS))
+        import subprocess
+        self.assertTrue(subprocess.run.__module__.startswith('subprocess'))
+
+
 class TestRepeatedCalls(unittest.TestCase):
     """OP 2 on #35/7665746150: the last call of a member must not settle it."""
 
@@ -604,7 +802,7 @@ class TestRepeatedCalls(unittest.TestCase):
 
     def judged(self, *calls, release=None):
         release = release or SimpleNamespace(images=(self.image,))
-        return self.entry.judge(release, {'channel': 'PROVIDED', 'calls': list(calls)})
+        return self.entry.judge(release, {'channel': 'PROVIDED', 'calls': list(calls)}, FakeRecorder())
 
     def test_a_later_pass_does_not_hide_an_earlier_failure_in_either_order(self):
         for calls in ((self.call('FAILED'), self.call()), (self.call(), self.call('FAILED')),
@@ -614,7 +812,14 @@ class TestRepeatedCalls(unittest.TestCase):
             self.assertIn('CONFLICT', members[0]['gates'].values())
 
     def test_two_passing_calls_for_one_member_are_not_concluded(self):
-        self.assertEqual(self.judged(self.call(), self.call())[0], 3)
+        verdict, members = self.judged(self.call(), self.call())
+        self.assertEqual((verdict, members[0]['observations']['E6']), (3, False))
+
+    def test_a_missing_gate_is_not_the_fail_safe_observation(self):
+        call = self.call()
+        call['gates'] = call['gates'][:1]
+        verdict, members = self.judged(call)
+        self.assertEqual((verdict, members[0]['observations']['E6']), (3, False))
 
     def test_one_passing_call_per_member_is_conform(self):
         self.assertEqual(self.judged(self.call())[0], 0)
