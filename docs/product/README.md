@@ -230,7 +230,7 @@ Os arquivos dos workflows ficam em `.github/workflows/`: `build-scan-publish-dev
 S3 e ECR) validam a plataforma.
 
 **Detecção e decisão de ciclo.** Em volta da cadeia há workflows de apoio. `cycle-dev.yml` despacha as etapas em
-ordem e para na primeira falha; `cycle-schedule.yml` decide, duas vezes por dia, se um ciclo é necessário, registra a
+ordem e para na primeira falha; `cycle-schedule.yml` decide, a cada duas horas, se um ciclo é necessário, registra a
 decisão e, com a variável `CYCLE_DEV_SCHEDULE_ENABLED` ligada, despacha o ciclo elegível; `cycle-observe-dev.yml`,
 `cycle-facts.yml` e `self-healing-detection-dev.yml` observam e coletam evidência sem promover nada. Todos são manuais,
 exceto o avaliador agendado. A primeira execução completa de um ciclo DEV está comprovada pelo run `47062837709`
