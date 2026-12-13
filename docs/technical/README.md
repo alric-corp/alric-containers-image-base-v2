@@ -66,7 +66,7 @@ alto** que a evidência alcança.
 | Fundação AWS de DEV em Terraform | Validado offline (gate do CL-10 §7.1); aplicação é do owner | `infra/`; `tests/unit/catalog/test_infra_parity.py` |
 | Monitor de retirada de pacotes do Wolfi | Implementado e integrado como ferramenta manual | `tools/wolfi_monitor/RUNBOOK.md` |
 | Build de várias unidades num só run (`units`) | Implementado e integrado (#177); sem run hospedado lido neste guia | `build-scan-publish-dev-roteiro.md`, seção 7; `build-scan-publish-dev.yml` |
-| Avaliador agendado do ciclo (`cycle-schedule.yml`, `schedule` duas vezes por dia) | Implementado e integrado; avalia, registra e, com `CYCLE_DEV_SCHEDULE_ENABLED=true` (ligada em 2026-12-03T08:29:20Z), o job `dispatch` despacha o ciclo elegível | `cycle-schedule.yml` é o único workflow com `schedule`; `tests/contracts/test_cycle_schedule_workflow.py`; capítulo 3.13; #179, comentário 7372355683 |
+| Avaliador agendado do ciclo (`cycle-schedule.yml`, `schedule` de duas em duas horas) | Implementado e integrado; avalia, registra e, com `CYCLE_DEV_SCHEDULE_ENABLED=true` (ligada em 2026-12-03T08:29:20Z), o job `dispatch` despacha o ciclo elegível | `cycle-schedule.yml` é o único workflow com `schedule`; `tests/contracts/test_cycle_schedule_workflow.py`; capítulo 3.13; #179, comentário 7372355683 |
 | Disparo automático de ciclos | Demonstrado só até o `HOLD`: o evento `schedule` `47116615496` despachou um ciclo (`47116874152`, `go1-26`) que parou antes do registro (`DEVELOP_MOVED_CONSUMED`); nenhum ciclo agendado chegou à promoção | #179, comentário 7380229789; capítulo 9.5 |
 | Rebuild periódico | Planejado | capítulo 9.5 |
 | Primeira execução completa do ciclo DEV (`cycle-dev.yml`) e prova D54 | **Demonstrado no DEV**: run `47062837709` (`nodejs24`, D54 de 03/12), todos os estágios em success, com promoção e leitura independente | #179, comentários 7372105461 e 7372109268; capítulo 3.12 |
@@ -78,7 +78,7 @@ alto** que a evidência alcança.
 | Exceção, allowlist e VEX de CVE | Planejado | não existe no código; capítulo 7 |
 | Atualização mecânica de uma receita da rota A (`mechanical-update.yml` e `mechanical-update-open.yml`) | Implementado e integrado; manual, com merge e abertura de PR desligados por padrão. Sem run hospedado lido neste guia | capítulos 3.15 e 3.16; capítulo 6 |
 | Atualização automática geral de dependências | Planejado | não há `dependabot.yml` nem Renovate; capítulo 6 |
-| Nome visível padronizado dos workflows (`Factory - ...`) | Implementado e integrado para 23 dos 29 workflows; os seis que ainda têm o nome antigo em inglês são `build-scan-publish-dev`, `consumer-smoke-dev`, `cycle-observe-dev`, `independent-read-dev`, `promote-dev` e `sign-dev` | `name:` dos YAMLs na `develop` `dc9bfeea`; capítulo 3.1. O renome é frente de workflow, não destes textos |
+| Nome visível padronizado dos workflows (`Factory - ...`) | Implementado e integrado para os 29 workflows (os seis que tinham o nome antigo em inglês foram renomeados pela #452) | `name:` dos YAMLs na `develop` `09071073`; capítulo 3.1 |
 | Lock de versões de pacote das imagens | Planejado | não há `apko.lock.json` em `pipeline/`; capítulo 4.1 |
 
 Os workflows de conformidade, de inspeção e de saúde têm contrato testado no repositório;

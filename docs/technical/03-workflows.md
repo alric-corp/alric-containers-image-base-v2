@@ -1,7 +1,7 @@
 # 3. Catálogo dos workflows
 
 Todos os 29 workflows de `.github/workflows/` têm linha na tabela 3.1, conferida contra a `develop` no commit
-`dc9bfeea` (29 arquivos, 23 com o nome `Factory - `; desde `322a6de9`, o `coverage-capture.yml` e o `coverage-capture-proof.yml` entraram, e o `cycle-schedule.yml` e o `mechanical-update.yml` mudaram). Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
+`09071073` (29 arquivos, todos com o nome `Factory - `; a #452 renomeou os seis que ainda tinham o nome antigo). Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
 `aws-readonly-proof.yml`. Os demais têm seção (3.2 a 3.25). Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
 permissões, uso de OIDC, concorrência, artifacts, o que lê e o que escreve, e como
 diagnosticar uma falha.
@@ -27,7 +27,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Factory - Leitura independente DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
 | `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates; com `CYCLE_HOM_ENABLED == 'true'`, o job `hom` despacha também `approve-policy-hom.yml` e `promote-hom.yml`, hoje desligado: seção 3.12) |
-| `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (a cada duas horas, no minuto 17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | avaliação por leitura e despacho DEV em job separado, conforme a ativação |
+| `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (a cada duas horas, nos minutos 17 e 32 UTC: dois crons, um slot por hora par) | `factory-v2-cycle-schedule` (próprio) | não | avaliação por leitura e despacho DEV em job separado, conforme a ativação |
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
 | `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | sim (só o job `merge`) | não (job `verify` só leitura; job `merge`, desligado por padrão, lê a PAT do Secrets Manager pela role compartilhada, sem Environment; ver 3.15) |
 | `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | sim (só o job `open`) | não (job `produce` só leitura; job `open`, desligado por padrão, lê a mesma PAT do Secrets Manager pela role compartilhada, sem Environment; job `record` só envia o recibo; ver 3.16) |
@@ -43,15 +43,15 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `coverage-capture-proof.yml` | `Factory - Prova de funcionamento do consumidor da cobertura D41/D46` | `workflow_dispatch` | `coverage-capture-proof` (próprio) | não | não (`contents: read` e `actions: read`, sem `id-token`, role nem segredo; publica só o `proof.json`; ver 3.25) |
 | `identity-gate.yml` | `Factory - gate de identidade (base protegida)` | `pull_request_target` em `develop` | nenhum | não | não (`checks: write` só para registrar o check; ver 3.22) |
 
-**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (...)` está em **23 dos 29** workflows (o sufixo
+**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (...)` está nos **29 dos 29** workflows (o sufixo
 varia: `(manual)`, `(automático)`, `(avaliacao)` ou nenhum, conforme o gatilho). Os nomes da tabela vêm dos YAMLs da
-`develop` `dc9bfeea`, sem renomear arquivos, jobs ou checks obrigatórios. **Seis workflows mantêm o nome antigo em
-inglês**, porque a frente dona do renome ainda não o aplicou: `build-scan-publish-dev.yml`, `consumer-smoke-dev.yml`,
-`cycle-observe-dev.yml`, `independent-read-dev.yml`, `promote-dev.yml` e `sign-dev.yml`. O renome é mudança de
-workflow e não é feito por este texto. Ao renomear, atualize esta tabela e o mapa do README técnico.
+`develop` `09071073`, sem renomear arquivos, jobs ou checks obrigatórios. Os seis que tinham o nome antigo em inglês
+(`build-scan-publish-dev.yml`, `consumer-smoke-dev.yml`, `cycle-observe-dev.yml`, `independent-read-dev.yml`,
+`promote-dev.yml` e `sign-dev.yml`) foram renomeados pela #452, só na linha `name:`. Ao criar ou renomear um workflow,
+atualize esta tabela e o mapa do README técnico.
 
 **Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (seção 3.13, corte 3c-2; D58). Ele roda
-duas vezes por dia; nenhum outro `on:` traz `schedule` (o teste `tests/contracts/test_cycle_schedule_workflow.py`
+de duas em duas horas (dois crons, `17 */2 * * *` e `32 */2 * * *`: 24 oportunidades de gatilho para 12 slots); nenhum outro `on:` traz `schedule` (o teste `tests/contracts/test_cycle_schedule_workflow.py`
 confere todos). O job `evaluate` só lê e registra; o job `dispatch` despacha o ciclo DEV elegível quando o evento é
 `schedule` e a variável `CYCLE_DEV_SCHEDULE_ENABLED` é `true`. A variável foi ligada em 2026-12-03T08:29:20Z (#179,
 comentário 7372355683). O primeiro evento agendado depois disso, run `47116615496`, despachou um único ciclo
@@ -200,8 +200,9 @@ modo keyless, Fulcio e Rekor públicos; assinaturas e attestations viram manifes
 | Input | Obrigatório | Regra |
 | --- | --- | --- |
 | `sha` | sim | head da ref (que precisa ser `refs/heads/develop`) |
-| `unit` | sim | unidade do catálogo |
-| `digests` | sim | pares `NOME=sha256:<64 hex>` separados por espaço; têm de ser exatamente os membros da unidade |
+| `unit` | exclusivo com `units` | unidade do catálogo; informe `unit` **ou** `units` |
+| `units` | exclusivo com `unit` | duas ou mais unidades inteiras do catálogo, em ordem de catálogo, separadas por espaço |
+| `digests` | sim | pares `NOME=sha256:<64 hex>` separados por espaço; têm de ser exatamente os membros da unidade (com `units`, os membros de todas as unidades, em ordem de catálogo) |
 | `build_run` | sim | id numérico do run de build |
 
 **Permissões.** `contents: read`, `id-token: write` (Fulcio e AWS), `actions: read` (baixar
@@ -221,7 +222,7 @@ entradas **públicas** no Rekor (o certificado carrega os nomes do repositório 
 
 **Limites.** O nome do artifact do SBOM está escrito como `sbom-and-build-inputs-1`: o
 workflow só assina builds cuja tentativa de build foi a primeira. A assinatura é por unidade
-e por disparo.
+e por disparo (um disparo pode cobrir mais de uma unidade inteira com `units`).
 
 **Falhas comuns.**
 
@@ -1378,7 +1379,7 @@ repositório, nunca do texto do repositório.
 | --- | --- | --- | --- |
 | `approve-policy-hom.yml` | `Factory - aprovação HOM por política` | `release`, `dev_operations`, `dev_approval_run` e `dev_read_run`; opcionais `caller_intent`, `expected_sha` e `cycle_key` | Job `admit` (sem OIDC) e job `approve` (`pipeline/hom/hosted.py approve`) para a Release, a partir da operação DEV que promoveu todas as unidades |
 | `promote-hom.yml` | `Factory - promoção HOM controlada` | `release`, `dev_operations`, `dev_approval_run`, `hom_approval_run` e `window`; opcionais `caller_intent`, `expected_sha` e `cycle_key` | Job `admit` (sem OIDC), job `copy` (`pipeline/hom/hosted.py copy`) e job `read-back` (`hosted.py verify`) |
-| `recover-hom.yml` | `Factory - recovery HOM controlado` | `release`, `source_op`, `reason`, `window` e, opcional, `recovery_operation` | Job `recover` (`pipeline/hom/hosted.py recover`) e job `read-back` (`hosted.py read-recovery`), sobre uma promoção HOM anterior, com o motivo registrado na janela |
+| `recover-hom.yml` | `Factory - recovery HOM controlado` | `release`, `source_op`, `reason`, `window` e, opcionais, `plan_only` (booleano, padrão `false`; com `true` só consulta o plano e não executa a recovery nem o `read-back`; ver `docs/runbooks/recover-hom.md`, seção 5A) e `recovery_operation` | Job `recover` (`pipeline/hom/hosted.py recover`) e job `read-back` (`hosted.py read-recovery`), sobre uma promoção HOM anterior, com o motivo registrado na janela |
 
 **O que depende de prova real.** A primeira execução DEV completa produz o resultado DEV admissível que a aprovação HOM
 exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). A política HOM está habilitada para `dotnet10` e `nodejs24` (a `dotnet10` desde o #450); para outra
