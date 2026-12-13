@@ -17,8 +17,12 @@ has at least one. No AWS, no token, no dispatch and no network is used.
 6. no IAM, variable, secret or Environment is new: only the ones promote-dev.yml and independent-read-dev.yml use.
 """
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from distroless_factory.drivers import verifier_tools
@@ -170,6 +174,149 @@ def problems(text):
     return found
 
 
+# --- the logic that decides green or red, executed ---------------------------------------------------------------------
+# The Verdict and the sanitizer are Python programs inside run blocks; the green or red of the job is the status they exit
+# with, and the steps that record the status of a command are shell. ``logic_problems`` runs the first two on made-up
+# reports and reads the others, so a change of any rule is a problem here (OP 2 on #35/7665746150, Codex A on #35/7665810004).
+ACCOUNT, ROLE, BUCKET = '123456789012', 'arn:aws:iam::123456789012:role/some-role', 'some-records-bucket'
+RUN = {'DISPATCH_SHA': 'a' * 40, 'DISPATCH_CONFIG_SHA256': 'b' * 64, 'DISPATCH_RELEASE': 'r9-a1',
+       'DISPATCH_SOURCE_SHA': 'c' * 40, 'DISPATCH_WINDOW': 'dev-window-1', 'DISPATCH_UNITS': 'go1-26 python3-14',
+       'DISPATCH_DIGESTS': 'go1-26=sha256:' + '1' * 64 + ' go1-26-dev=sha256:' + '2' * 64 + ' python3-14=sha256:' + '3' * 64,
+       'GITHUB_RUN_ID': '77', 'GITHUB_RUN_ATTEMPT': '1'}
+IDENTIFIERS = {'FACTORY_V2_DEV_ACCOUNT': ACCOUNT, 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': ROLE,
+               'FACTORY_V2_DEV_RECORDS_BUCKET': BUCKET}
+STEP_NAMES = {'ready': 'Step 1 of 3 - ready (bind the Release to the inputs)',
+              'prefetch': 'Step 2 of 3 - pre-fetch the layout of every member by digest',
+              'verify': 'Step 3 of 3 - verify TRUST and SCAN on every member digest'}
+
+
+def embedded(run):
+    """The program of the first PY here-document of a run block."""
+    start = run.index("<<'PY'")
+    start = run.index('\n', start) + 1
+    return run[start:run.index('\nPY\n', start) + 1]
+
+
+def good_receipt():
+    members = [{'artifact': pair.split('=')[0], 'digest': pair.split('=')[1],
+                'gates': {'SCAN': 'PASSED', 'TRUST': 'PASSED'}, 'evidence': 'OBSERVED'}
+               for pair in RUN['DISPATCH_DIGESTS'].split(' ')]
+    return {'record': 'verifier-conformance-receipt', 'schema_version': 1, 'sha': RUN['DISPATCH_SHA'],
+            'config_sha256': RUN['DISPATCH_CONFIG_SHA256'], 'release': RUN['DISPATCH_RELEASE'],
+            'source_sha': RUN['DISPATCH_SOURCE_SHA'], 'window': RUN['DISPATCH_WINDOW'], 'op_id': 'op-promote-r77-a1',
+            'units': ['go1-26', 'python3-14'], 'members': members, 'verdict': 'CONFORM'}
+
+
+def run_python(program, argv, env, cwd):
+    clean = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), **env}
+    done = subprocess.run([sys.executable, '-I', '-', *argv], input=program, capture_output=True, text=True, env=clean,
+                          cwd=cwd, timeout=60, check=False)
+    return done.returncode, done.stdout + done.stderr
+
+
+def verdict_code(program, receipt=None, code='0', raw=None):
+    """The exit status of the Verdict program over a made-up reports folder (None: the file is absent)."""
+    with tempfile.TemporaryDirectory() as folder:
+        reports = Path(folder)
+        if code is not None:
+            (reports / 'c3-verify.exit').write_text(code + '\n')
+        if raw is not None:
+            (reports / 'receipt.json').write_text(raw, encoding='utf-8')
+        elif receipt is not None:
+            (reports / 'receipt.json').write_text(json.dumps(receipt), encoding='utf-8')
+        return run_python(program, [str(reports)], RUN, folder)[0]
+
+
+def sanitize_outcome(program, files, env):
+    """(exit status, {name: text}) of the sanitizer over made-up reports."""
+    with tempfile.TemporaryDirectory() as folder:
+        source, target = Path(folder) / 'reports', Path(folder) / 'public'
+        source.mkdir()
+        target.mkdir()
+        for name, text in files.items():
+            (source / name).write_text(text, encoding='utf-8')
+        status, _ = run_python(program, [str(source), str(target)], env, folder)
+        return status, {path.name: path.read_text(encoding='utf-8') for path in target.iterdir()}
+
+
+def logic_problems(text):
+    """What is wrong with the rules that decide green or red in ``text``; the real workflow has none."""
+    doc = load(text)
+    found = []
+    verdict = embedded(step_named(doc, 'Verdict')['run'])
+    good = good_receipt()
+    first = good['members'][0]
+    rest = good['members'][1:]
+
+    def broken(**changes):
+        receipt = json.loads(json.dumps(good))
+        receipt.update(changes)
+        return receipt
+    if verdict_code(verdict, good) != 0:
+        found.append('the receipt of this run, CONFORM with exit 0, does not pass the Verdict')
+    cases = {
+        'a verdict that is not CONFORM': dict(receipt=broken(verdict='NOT_CONFORM')),
+        'a verdict NOT_CONCLUDED': dict(receipt=broken(verdict='NOT_CONCLUDED')),
+        'an exit status that is not 0': dict(receipt=good, code='3'),
+        'an exit status not recorded': dict(receipt=good, code=None),
+        'an exit status that is not a number': dict(receipt=good, code='x'),
+        'no receipt': dict(receipt=None),
+        'a receipt that is not JSON': dict(raw='{'),
+        'a receipt that is not an object': dict(raw='[]'),
+        'a receipt of another sha': dict(receipt=broken(sha='d' * 40)),
+        'a receipt of another release': dict(receipt=broken(release='r8-a1')),
+        'a receipt of another configuration': dict(receipt=broken(config_sha256='e' * 64)),
+        'a receipt of another source commit': dict(receipt=broken(source_sha='f' * 40)),
+        'a receipt of another window': dict(receipt=broken(window='other-window')),
+        'a receipt of another operation': dict(receipt=broken(op_id='op-promote-r78-a1')),
+        'a receipt of other units': dict(receipt=broken(units=['go1-26'])),
+        'a receipt with no member': dict(receipt=broken(members=[])),
+        'a receipt with the members missing': dict(receipt=broken(members=good['members'][:1])),
+        'a receipt with an extra member': dict(receipt=broken(members=good['members'] + [dict(first, artifact='extra')])),
+        'a receipt with a repeated member': dict(receipt=broken(members=good['members'] + [good['members'][1]])),
+        'a receipt with another digest': dict(receipt=broken(members=[dict(first, digest='sha256:' + '9' * 64)] + rest)),
+        'a member with a gate FAILED': dict(receipt=broken(
+            members=[dict(first, gates={'SCAN': 'FAILED', 'TRUST': 'PASSED'})] + rest)),
+        'a member with a gate absent': dict(receipt=broken(
+            members=[dict(first, gates={'SCAN': 'PASSED', 'TRUST': None})] + rest)),
+        'a member with the gates in conflict': dict(receipt=broken(
+            members=[dict(first, gates={'SCAN': 'CONFLICT', 'TRUST': 'PASSED'})] + rest)),
+        'a member whose evidence was not observed': dict(receipt=broken(
+            members=[dict(first, evidence='NOT_OBSERVED')] + rest)),
+    }
+    for name, arguments in cases.items():
+        if verdict_code(verdict, **arguments) == 0:
+            found.append(f'the Verdict passes {name}')
+    # the sanitizer replaces what it knows, refuses what it cannot be sure of, and publishes nothing otherwise
+    sanitize = embedded(step_named(doc, 'Sanitize the reports')['run'])
+    status, out = sanitize_outcome(
+        sanitize, {'a.txt': f'role {ROLE} in {ACCOUNT} bucket {BUCKET} and arn:aws:s3:::other-bucket/key'}, IDENTIFIERS)
+    if status != 0 or any(item in out.get('a.txt', 'x') for item in (ACCOUNT, BUCKET, 'some-role', 'arn:aws')):
+        found.append('the sanitizer does not replace the identifiers of the account')
+    status, out = sanitize_outcome(sanitize, {'a.txt': 'a bare arn:aws" is left'}, IDENTIFIERS)
+    if status == 0 or out:
+        found.append('the sanitizer publishes a text where an identifier remains')
+    status, out = sanitize_outcome(sanitize, {'a.txt': 'nothing here'}, {})
+    if status == 0 or out:
+        found.append('the sanitizer publishes without knowing the identifiers to remove')
+    # the steps that record the status of a command, and the steps that always run
+    for key in ('ready', 'prefetch'):
+        run = step_named(doc, STEP_NAMES[key])['run']
+        if '|| rc=$?' not in run or 'echo "$rc" > "$base/reports/$label.exit"' not in run or not re.search(
+                r'\[ "\$rc" = 0 \] \|\| \{[^\n]*; exit 1; \}', run):
+            found.append(f'the {key} step does not fail the job on a status other than 0')
+    run = step_named(doc, STEP_NAMES['verify'])['run']
+    if '|| rc=$?' not in run or 'echo "$rc" > "$base/reports/$label.exit"' not in run or 'label=c3-verify' not in run:
+        found.append('the verify step does not record its exit status where the Verdict reads it')
+    for name in ('Sanitize the reports', 'Upload the sanitized receipt (retention RD-09)'):
+        if step_named(doc, name).get('if') != 'always()':
+            found.append(f'{name} does not run when the job is red')
+    if re.search(r'stderr\.txt"[^\n]*GITHUB_STEP_SUMMARY|cat [^\n]*stderr',
+                 '\n'.join(code(item.get('run', '')) for item in steps_of(doc))):
+        found.append('a step publishes the raw stderr of the entry')
+    return found
+
+
 class RealWorkflow(unittest.TestCase):
     def test_the_workflow_has_no_problem(self):
         self.assertEqual(problems(TEXT), [])
@@ -300,6 +447,71 @@ class Mutants(unittest.TestCase):
                                  "      - name: Verdict\n        if: ${{ false }}\n        timeout-minutes: 5\n"), 'skip')
         self.refused(self.mutate('      - name: Verdict\n', '      - name: Extra\n        run: echo x\n        timeout-minutes: 1\n      - name: Verdict\n'),
                      'closed list')
+
+
+class LogicMutants(unittest.TestCase):
+    """The rules that decide green or red: the real workflow has no problem and each mutant has one."""
+
+    def test_the_real_workflow_has_no_logic_problem(self):
+        self.assertEqual(logic_problems(TEXT), [])
+
+    def refused(self, old, new, fragment, count=1):
+        self.assertEqual(TEXT.count(old), count, old)
+        found = logic_problems(TEXT.replace(old, new))
+        self.assertTrue(any(fragment in item for item in found), (old, found))
+
+    def test_the_verdict_mutants(self):
+        gates = "if member.get('gates') != {'SCAN': 'PASSED', 'TRUST': 'PASSED'} or member.get('evidence') != 'OBSERVED':"
+        verdict = "if (code, receipt.get('verdict')) != (0, 'CONFORM'):"
+        for old, new, fragment in (
+                (verdict, 'if False:', 'Verdict passes'),
+                (verdict, "if receipt.get('verdict') != 'CONFORM':", 'exit status'),
+                (verdict, 'if code != 0:', 'NOT_'),
+                ('if receipt.get(key) != value:', 'if False:', 'another'),
+                ("if {name: item.get('digest') for name, item in found.items()} != digests:", 'if False:', 'member'),
+                ("or member['artifact'] in found:", 'or False:', 'repeated'),
+                (gates, "if member.get('gates') != {'SCAN': 'PASSED', 'TRUST': 'PASSED'}:", 'evidence'),
+                (gates, "if member.get('evidence') != 'OBSERVED':", 'gate'),
+                ("code = int((reports / 'c3-verify.exit').read_text().strip())", 'code = 0', 'exit status'),
+        ):
+            with self.subTest(old=old[:50], new=new[:30]):
+                self.refused(old, new, fragment)
+
+    def test_an_empty_receipt_needs_both_of_its_guards_removed_to_pass(self):
+        # the two guards overlap on purpose (no member, and not exactly the members of the dispatch): each alone is an
+        # equivalent mutant, so the mutant removes both.
+        text = TEXT.replace('if not isinstance(members, list) or not members:', 'if not isinstance(members, list):')
+        self.assertEqual(logic_problems(text), [])
+        text = text.replace("if {name: item.get('digest') for name, item in found.items()} != digests:", 'if False:')
+        self.assertTrue(any('no member' in item for item in logic_problems(text)))
+
+    def test_the_steps_that_record_a_status_and_the_steps_that_always_run(self):
+        ok = '[ "$rc" = 0 ] || {'
+        self.assertEqual(TEXT.count(ok), 2)
+        first = TEXT.index(ok)
+        second = TEXT.index(ok, first + 1)
+        for position, key in ((first, 'ready'), (second, 'prefetch')):
+            mutant = TEXT[:position] + '[ "$rc" = 0 ] || true; { :' + TEXT[position + len('[ "$rc" = 0 ] || {'):]
+            self.assertTrue(any(key in item for item in logic_problems(mutant)), key)
+        self.refused('          echo "$rc" > "$base/reports/$label.exit"\n          echo "verify ended',
+                     '          echo "verify ended', 'verify step', count=1)
+        self.refused("        if: always()\n        timeout-minutes: 5\n        env:\n          # The shared sanitizer",
+                     "        if: success()\n        timeout-minutes: 5\n        env:\n          # The shared sanitizer",
+                     'Sanitize the reports does not run')
+        self.refused("        if: always()\n        timeout-minutes: 10\n", "        if: success()\n        timeout-minutes: 10\n",
+                     'Upload the sanitized receipt')
+
+    def test_the_sanitizer_mutants(self):
+        refusal = "if any(literal in text for literal, _ in literals) or 'arn:aws' in text:"
+        self.refused(refusal, 'if False:', 'identifier remains')
+        self.refused("              for literal, placeholder in literals:\n                  text = text.replace(literal, placeholder)\n",
+                     '', 'does not replace')
+
+    def test_the_raw_diagnostic_is_not_published(self):
+        old = '          tee -a "$GITHUB_STEP_SUMMARY" < "$base/reports/$label.stdout.txt"\n'
+        self.assertEqual(TEXT.count(old), 2)
+        mutant = TEXT.replace(old, '          cat "$base/reports/$label.stdout.txt" "$base/reports/$label.stderr.txt" | tee -a "$GITHUB_STEP_SUMMARY"\n')
+        self.assertTrue(any('raw stderr' in item for item in logic_problems(mutant)))
 
 
 if __name__ == '__main__':

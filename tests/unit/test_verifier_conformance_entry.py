@@ -589,6 +589,55 @@ class TestVerdict(Steps):
             self.assertNotIn(forbidden, text)
 
 
+class TestRepeatedCalls(unittest.TestCase):
+    """OP 2 on #35/7665746150: the last call of a member must not settle it."""
+
+    def setUp(self):
+        self.entry = load('verifier_conformance_entry')
+        self.release = release(run=900, units=(GO,))
+        self.image = self.release.images[0]
+
+    def call(self, trust='PASSED', scan='PASSED', image=None):
+        image = image or self.image
+        return {'image': {'artifact': image.artifact, 'digest': image.digest}, 'evidence': good_evidence(),
+                'gates': [{'gate': 'TRUST', 'status': trust}, {'gate': 'SCAN', 'status': scan}]}
+
+    def judged(self, *calls, release=None):
+        release = release or SimpleNamespace(images=(self.image,))
+        return self.entry.judge(release, {'channel': 'PROVIDED', 'calls': list(calls)})
+
+    def test_a_later_pass_does_not_hide_an_earlier_failure_in_either_order(self):
+        for calls in ((self.call('FAILED'), self.call()), (self.call(), self.call('FAILED')),
+                      (self.call(scan='FAILED'), self.call()), (self.call(), self.call(scan='FAILED'))):
+            verdict, members = self.judged(*calls)
+            self.assertEqual(verdict, 1)
+            self.assertIn('CONFLICT', members[0]['gates'].values())
+
+    def test_two_passing_calls_for_one_member_are_not_concluded(self):
+        self.assertEqual(self.judged(self.call(), self.call())[0], 3)
+
+    def test_one_passing_call_per_member_is_conform(self):
+        self.assertEqual(self.judged(self.call())[0], 0)
+
+    def test_a_second_call_of_another_member_does_not_count_for_this_one(self):
+        other = self.release.images[1] if len(self.release.images) > 1 else None
+        if other is not None:
+            self.assertEqual(self.judged(self.call(), self.call(image=other))[0], 0)
+
+
+class TestDefectIsClosed(Steps):
+    def test_a_defect_prints_only_the_class_of_the_error(self):
+        def compose(invocation):
+            raise RuntimeError('bucket-of-the-account-xyz arn:aws:iam::123456789012:role/r')
+        err = io.StringIO()
+        out = self.dir / 'defect.json'
+        argv = self.world.args('ready') + ['--out', str(out)]
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = self.entry.main(argv, compose=compose, guard_installer=lambda *a, **k: FakeGuard())
+        self.assertEqual((code, err.getvalue()), (70, 'defect: RuntimeError\n'))
+        self.assertFalse(out.exists())
+
+
 class TestPrefetch(Steps):
     def test_each_member_is_fetched_by_its_digest_into_its_own_layout_and_only_its_repository_is_open(self):
         calls, seen = [], {}

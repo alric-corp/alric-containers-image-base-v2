@@ -307,7 +307,9 @@ jobs:
             > "$base/reports/$label.stdout.txt" 2> "$base/reports/$label.stderr.txt" || rc=$?
           rm -f -- "$base/identity/$label/oidc-token"
           echo "$rc" > "$base/reports/$label.exit"
-          cat "$base/reports/$label.stdout.txt" "$base/reports/$label.stderr.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Only the closed line of the entry reaches the summary. The diagnostic stays in the reports, and it reaches the
+          # artifact only through the sanitizer below.
+          tee -a "$GITHUB_STEP_SUMMARY" < "$base/reports/$label.stdout.txt"
           [ "$rc" = 0 ] || { echo "::error::NO_GO: the Release is not the one of the dispatch (exit ${rc})"; exit 1; }
 
       - name: Step 2 of 3 - pre-fetch the layout of every member by digest
@@ -337,7 +339,9 @@ jobs:
             > "$base/reports/$label.stdout.txt" 2> "$base/reports/$label.stderr.txt" || rc=$?
           rm -f -- "$base/identity/$label/oidc-token"
           echo "$rc" > "$base/reports/$label.exit"
-          cat "$base/reports/$label.stdout.txt" "$base/reports/$label.stderr.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Only the closed line of the entry reaches the summary. The diagnostic stays in the reports, and it reaches the
+          # artifact only through the sanitizer below.
+          tee -a "$GITHUB_STEP_SUMMARY" < "$base/reports/$label.stdout.txt"
           [ "$rc" = 0 ] || { echo "::error::the pre-fetch did not conclude (exit ${rc})"; exit 1; }
           # Explicit read modes, independent of the process umask.
           find /opt/factory-v2/layouts -type d -exec chmod 0755 {} +
@@ -371,22 +375,60 @@ jobs:
       - name: Verdict
         timeout-minutes: 5
         run: |
-          # No network. Green only for a receipt of this run, with every member CONFORM and exit status 0.
+          # No network. Green only for a receipt of this run that names EXACTLY the members and the bindings of the
+          # dispatch, every one CONFORM, with the exit status of the verify step 0. A receipt with no member, with
+          # another member, with a repeated one or from another run is red.
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
-          python3 -I - "$base/reports" "$DISPATCH_SHA" "$DISPATCH_RELEASE" "$DISPATCH_CONFIG_SHA256" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import json, pathlib, sys
-          reports, sha, release, config = pathlib.Path(sys.argv[1]), *sys.argv[2:5]
-          code = int((reports / 'c3-verify.exit').read_text().strip())
-          receipt = json.loads((reports / 'receipt.json').read_text(encoding='utf-8'))
-          bound = (receipt.get('record'), receipt.get('sha'), receipt.get('release'), receipt.get('config_sha256'))
-          if bound != ('verifier-conformance-receipt', sha, release, config):
-              sys.exit('the receipt is not of this run')
-          for member in receipt['members']:
-              print(f'{member["artifact"]} {member["digest"]} TRUST {member["gates"]["TRUST"]} SCAN {member["gates"]["SCAN"]}')
+          python3 -I - "$base/reports" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib, sys
+          reports = pathlib.Path(sys.argv[1])
+          env = os.environ
+
+          def refuse(why):
+              sys.exit(f'verifier conformance: {why}')
+
+          try:
+              code = int((reports / 'c3-verify.exit').read_text().strip())
+          except (OSError, ValueError):
+              refuse('the exit status of the verify step was not recorded')
+          try:
+              receipt = json.loads((reports / 'receipt.json').read_text(encoding='utf-8'))
+          except (OSError, ValueError):
+              refuse('the receipt is absent or unreadable')
+          if not isinstance(receipt, dict):
+              refuse('the receipt is not an object')
+          digests = {}
+          for pair in env['DISPATCH_DIGESTS'].split(' '):
+              artifact, _, digest = pair.partition('=')
+              digests[artifact] = digest
+          bound = {'record': 'verifier-conformance-receipt', 'schema_version': 1, 'sha': env['DISPATCH_SHA'],
+                   'config_sha256': env['DISPATCH_CONFIG_SHA256'], 'release': env['DISPATCH_RELEASE'],
+                   'source_sha': env['DISPATCH_SOURCE_SHA'], 'window': env['DISPATCH_WINDOW'],
+                   'op_id': f'op-promote-r{env["GITHUB_RUN_ID"]}-a{env["GITHUB_RUN_ATTEMPT"]}',
+                   'units': sorted(env['DISPATCH_UNITS'].split(' '))}
+          for key, value in bound.items():
+              if receipt.get(key) != value:
+                  refuse(f'the receipt is not of this run ({key})')
+          members = receipt.get('members')
+          if not isinstance(members, list) or not members:
+              refuse('the receipt has no member')
+          found = {}
+          for member in members:
+              if not isinstance(member, dict) or not isinstance(member.get('artifact'), str) or member['artifact'] in found:
+                  refuse('a member of the receipt is malformed or repeated')
+              found[member['artifact']] = member
+          if {name: item.get('digest') for name, item in found.items()} != digests:
+              refuse('the members of the receipt are not exactly the digests of the dispatch')
+          for name in sorted(found):
+              member = found[name]
+              print(f'{name} {member["digest"]} TRUST {(member.get("gates") or {}).get("TRUST")} '
+                    f'SCAN {(member.get("gates") or {}).get("SCAN")} evidence {member.get("evidence")}')
+              if member.get('gates') != {'SCAN': 'PASSED', 'TRUST': 'PASSED'} or member.get('evidence') != 'OBSERVED':
+                  refuse(f'{name} is not CONFORM')
           if (code, receipt.get('verdict')) != (0, 'CONFORM'):
-              sys.exit(f'verifier conformance: {receipt.get("verdict")} (exit {code})')
-          print(f'verifier conformance of {release}: CONFORM, {len(receipt["members"])} member(s)')
+              refuse(f'{receipt.get("verdict")} (exit {code})')
+          print(f'verifier conformance of {env["DISPATCH_RELEASE"]}: CONFORM, {len(members)} member(s)')
           PY
 
       - name: Sanitize the reports

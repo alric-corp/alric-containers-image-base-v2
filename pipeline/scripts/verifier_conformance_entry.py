@@ -50,7 +50,6 @@ import json
 import os
 import re
 import sys
-import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -368,27 +367,37 @@ def judge(release, report):
     A member is conform only with TRUST and SCAN PASSED on its exact digest AND the evidence of the call that gave
     them observed, bound to that member by the digest of the call's image. A positive gate without the observation is
     not concluded (never conform), and so is a report whose evidence channel was not provided.
+
+    One call per member is what the entry makes. A member that shows more than one call is never settled by the last
+    one: any call with a gate that is not PASSED makes it NOT_CONFORM, and otherwise it is NOT_CONCLUDED (the entry did
+    not make that call, so the report is not the one it expects), whatever the order of the calls.
     """
     calls = report.get('calls') or []
     channel = report.get('channel') == 'PROVIDED'
-    found, proof = {}, {}
+    found, proof, count = {}, {}, {}
     for call in calls:
         image = call.get('image') or {}
         key = (image.get('artifact'), image.get('digest'))
+        count[key] = count.get(key, 0) + 1
         proof[key] = proof.get(key, True) and channel and observed(call.get('evidence'))
         for item in call.get('gates') or []:
-            found[key + (item['gate'],)] = item['status']
+            found.setdefault(key + (item['gate'],), []).append(item['status'])
     members, verdict = [], CONFORM
     for image in release.images:
-        gates = {gate: found.get((image.artifact, image.digest, gate)) for gate in GATES}
-        seen = proof.get((image.artifact, image.digest), False)
+        key = (image.artifact, image.digest)
+        given = {gate: found.get(key + (gate,), []) for gate in GATES}
+        # a gate shows its status only when every call agrees; a conflict is shown as such
+        gates = {gate: (None if not statuses else statuses[0] if len(set(statuses)) == 1 else 'CONFLICT')
+                 for gate, statuses in given.items()}
+        seen = proof.get(key, False)
         members.append({'artifact': image.artifact, 'digest': image.digest, 'gates': gates,
                         'evidence': 'OBSERVED' if seen else 'NOT_OBSERVED'})
-        if any(status is None for status in gates.values()):
+        statuses = [status for values in given.values() for status in values]
+        if any(not values for values in given.values()):
             verdict = max(verdict, NOT_CONCLUDED)
-        elif any(status != 'PASSED' for status in gates.values()):
+        elif any(status != 'PASSED' for status in statuses):
             verdict = max(verdict, NOT_CONFORM)
-        elif not seen:
+        elif not seen or count.get(key, 0) != 1:
             verdict = max(verdict, NOT_CONCLUDED)
     return verdict, members
 
@@ -473,7 +482,9 @@ def main(argv=None, *, compose=None, prefetch_main=None, guard_installer=install
         sys.stderr.write(f'refused: {error}\n')
         return REFUSED
     except Exception as error:   # noqa: BLE001 -- anything else is a defect, never a pass
-        traceback.print_exception(type(error), error, error.__traceback__, file=sys.stderr)
+        # Only the class of the error: its message and its traceback can carry an identifier of the account (a bucket, a
+        # key, a role) and this stream is kept with the reports. The class name is closed.
+        sys.stderr.write(f'defect: {type(error).__name__}\n')
         return DEFECT
 
 
