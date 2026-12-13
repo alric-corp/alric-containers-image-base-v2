@@ -483,6 +483,12 @@ e SC-FAULT (faltas injetadas). As 11 hipóteses alternáveis também ficam
 rodam. Contra o modelo, atrás de um dublê do cliente, os 49 reproduzem o resultado da
 fase 0 (teste offline).
 
+**E-5, `ecr:BatchCheckLayerAvailability@TE-3` (#234).** Depois do `SC-M08` e antes do teardown, a execução hospedada lê
+de volta uma camada que o próprio cenário semeou (a de `layers` do manifesto, não a do config), no repositório
+temporário do cenário. O resultado fica no campo `te3` da linha do `SC-M08` e em `e5_pairs`, **separado do veredito M/H**: um 403
+ou um erro nessa leitura não muda o `SC-M08` nem o `SC-H-20`. Só `OBSERVED` conta: status HTTP exatamente 200, o digest pedido em
+`AVAILABLE` e nenhuma falha. Nenhum repositório é criado só para a prova.
+
 O que a execução ainda exige, nenhum item preparado aqui: o workflow no `develop` (a
 branch padrão, a única de onde um workflow só de dispatch pode ser disparado); a
 autorização detalhada do owner; a policy inline da role única com as 11 ações de
