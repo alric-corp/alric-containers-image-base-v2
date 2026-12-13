@@ -789,14 +789,16 @@ class RealBackend(ConformanceBackend):
             result["reason"] = "the run is stopped"
             return result
         events_mark, calls_mark = len(self.events), len(self.calls)
-        outcome = None
+        outcome, kinds = None, []
         try:
             outcome = self.batch_check_layer_availability(account, region, repositoryName=repository_name,
                                                           layerDigests=[digest])
         except (Inconclusive, HarnessFault, RunStopped) as error:
             result.update(result="INCONCLUSIVE", reason=type(error).__name__)
-        kinds = [event.kind for event in self.events[events_mark:]]
-        del self.events[events_mark:]
+        finally:
+            # also when something unforeseen escapes: no event of this read may reach the scenario's own
+            kinds = [event.kind for event in self.events[events_mark:]]
+            del self.events[events_mark:]
         call = self.calls[calls_mark] if len(self.calls) > calls_mark else {}
         result["status"] = call.get("status")
         if outcome is None:

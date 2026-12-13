@@ -454,6 +454,33 @@ class Te3PairTests(Sweep):
                 self.assertEqual(rows["SC-M08"]["verdict"]["status"], "PASS")
                 self.assertEqual(rows["SC-H-20"]["verdict"]["status"], "PASS")
 
+    def test_a_defect_of_the_read_still_goes_through_the_teardown_and_is_not_an_observation(self):
+        def broken(answer, p):
+            raise RuntimeError("an unforeseen defect of the double")
+        for ids in (self.IDS, {"SC-M08"}):
+            with self.subTest(ids=sorted(ids)):
+                ecr = self.answering(broken)
+                rows, code, _ = self.run_ids(ecr, ids=ids)
+                row = rows["SC-M08"]
+                self.assertEqual(row["te3"]["result"], "HARNESS_ERROR")      # recorded, never an observation
+                self.assertIn("RuntimeError", row["te3"]["reason"])
+                self.assertEqual(row["verdict"]["status"], "PASS")           # the M/H verdicts are untouched
+                self.assertEqual(code, harness.EXIT_OK)
+                for ident in ids:
+                    self.assertEqual(rows[ident]["class"], "CONFORMS")
+                    self.assertNotIn("harness_error", [event["kind"] for event in rows[ident]["events"]])
+                names = [operation for operation, _ in ecr.calls]
+                self.assertEqual(names.count("create_repository"), names.count("delete_repository"))
+                self.assertEqual(ecr._registry()._repositories, {})          # the absence was read back
+                self.assertTrue(row["cleanup"]["complete"])
+                self.assertEqual(row["cleanup"]["created"], row["cleanup"]["created_confirmed_absent"])
+
+    def test_the_report_names_a_defect_of_the_read_apart_from_the_counts(self):
+        code, report, _ = self.sweep(self.answering(lambda a, p: (_ for _ in ()).throw(RuntimeError("x"))))
+        self.assertEqual(code, harness.EXIT_OK)
+        self.assertEqual(report["e5_pairs"], {rb.TE3_PAIR: "HARNESS_ERROR"})
+        self.assertEqual(report["counts"], {"CONFORMS": 49, "NOT_EXECUTED": 24})
+
     def test_a_diverging_m_08_does_not_stop_the_read_and_the_read_does_not_change_it(self):
         ecr = support.ModelEcrClient()
         original = ecr.put_image

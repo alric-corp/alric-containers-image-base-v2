@@ -584,7 +584,13 @@ def run_real_catalog(catalog: list, *, ecr, config, preimages, masker, sleep, cl
             error = exc
         if error is None and scenario.id == rb.TE3_SCENARIO and getattr(observation, "te3_layer", None):
             # E-5, TE-3: a read of the layer the scenario seeded, before the teardown, with a result of its own
-            te3 = backend.layer_probe(scenarios.ACCOUNT, scenarios.REGION, scenarios.REPO, observation.te3_layer)
+            try:
+                te3 = backend.layer_probe(scenarios.ACCOUNT, scenarios.REGION, scenarios.REPO,
+                                          observation.te3_layer)
+            except Exception as exc:  # noqa: BLE001 - a defect of the read never skips the teardown below
+                te3 = {"pair": rb.TE3_PAIR, "layer_digest": observation.te3_layer, "result": "HARNESS_ERROR",
+                       "status": None, "availability": None, "failures": None,
+                       "reason": f"the read raised {type(exc).__name__}"}
         ended = clock()
         created = [backend._alias_of({"repositoryName": ref}) for kind, ref in backend.ledger.created
                    if kind == "repository"]
