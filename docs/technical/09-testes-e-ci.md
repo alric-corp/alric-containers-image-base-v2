@@ -119,7 +119,7 @@ pacote antes de rodar a suíte** (seção 5.3), como o CI faz.
 ## 9.5 Operação agendada
 
 **Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (capítulo 3, seção 3.13), que roda
-duas vezes por dia (11:17 e 23:17 UTC). O job `evaluate` lê o GitHub, decide por unidade se um ciclo é necessário e
+de duas em duas horas (dois crons, `17 */2 * * *` e `32 */2 * * *`: slots nos minutos 17 das horas pares UTC, com o `:32` como segunda oportunidade do mesmo slot). O job `evaluate` lê o GitHub, decide por unidade se um ciclo é necessário e
 grava o registro da decisão. O job `dispatch` despacha o ciclo DEV elegível quando a variável `CYCLE_DEV_SCHEDULE_ENABLED`
 é `true` (ligada em 2026-12-03T08:29:20Z, #179, comentário 7372355683). O avaliador não tem OIDC nem AWS; o ciclo
 despachado usa os gates dos próprios workflows. O teste
