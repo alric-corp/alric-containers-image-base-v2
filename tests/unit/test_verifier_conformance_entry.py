@@ -1018,7 +1018,7 @@ class TestFinalEnvironmentParser(unittest.TestCase):
         command = self.TOOL if command is None else command
         return self.entry.final_environment(['sudo', 'unshare', *middle, *command], command)
 
-    def test_the_assignments_between_the_reconstruction_and_the_expected_command(self):
+    def test_the_assignments_after_the_last_env_i_up_to_the_tool(self):
         self.assertEqual(self.parse('/usr/bin/env', '-i', 'A=1', 'B=/x y'), {'A': '1', 'B': '/x y'})
         self.assertEqual(self.parse('/usr/bin/env', '-i'), {})
 
@@ -1051,11 +1051,20 @@ class TestFinalEnvironmentParser(unittest.TestCase):
         argv = ['/usr/bin/env', '-i', 'A=1', '/opt/another', 'verify', '--flag']
         self.assertIsNone(self.entry.final_environment(argv, self.TOOL))
 
-    def test_the_last_reconstruction_that_leads_to_the_tool_is_the_one(self):
+    def test_the_last_reconstruction_wins_never_the_first(self):
         argv = ['/usr/bin/env', '-i', 'INTERMEDIATE=1', '/usr/bin/env', '-i', 'FINAL=1', *self.TOOL]
         self.assertEqual(self.entry.final_environment(argv, self.TOOL), {'FINAL': '1'})
+        # and a later block never replaces it: the form must END in the tool (was: OTHER=2 won)
+        argv = ['/usr/bin/env', '-i', 'FINAL=1', *self.TOOL, '/usr/bin/env', '-i', 'OTHER=2', 'x']
+        self.assertIsNone(self.entry.final_environment(argv, self.TOOL))
 
-    def test_no_reconstruction_or_no_command_has_no_final_environment(self):
+    def test_a_token_that_is_not_a_name_ends_the_assignments(self):
+        # a word with no = ends the assignments and is then the command: if it is not the expected one, the form is refused
+        # (was: B-C=2 ended the reading with D=3 left out; now B-C=2 is an assignment, as env reads it)
+        self.assertIsNone(self.parse('/usr/bin/env', '-i', 'A=1', 'not-an-assignment', 'D=3'))
+        self.assertEqual(self.parse('/usr/bin/env', '-i', 'A=1', 'B-C=2', 'D=3'), {'A': '1', 'B-C': '2', 'D': '3'})
+
+    def test_no_reconstruction_has_no_final_environment(self):
         for argv in (self.TOOL, [], ['/usr/bin/env', *self.TOOL], ['env', '-i', 'A=1', *self.TOOL], ['-i', 'A=1', *self.TOOL]):
             with self.subTest(argv=argv):
                 self.assertIsNone(self.entry.final_environment(argv, self.TOOL))
