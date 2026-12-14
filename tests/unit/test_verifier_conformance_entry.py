@@ -19,6 +19,8 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -235,7 +237,7 @@ class FakeRecorder:
 def good_evidence():
     return {'cause': None, 'cosign': {'executed': 'v3.1.3', 'pinned': 'v3.1.3', 'source': 'RUNNING_TOOL'},
             'trivy': {'executed': '0.76.2', 'pinned': '0.76.2', 'source': 'RUNNING_TOOL'},
-            'vulnerability_db': {'digest': 'sha256:' + 'd' * 64, 'downloaded_at': 't', 'source': 'RUNNING_TOOL',
+            'vulnerability_db': {'digest': None, 'downloaded_at': 't', 'source': 'RUNNING_TOOL',
                                  'updated_at': 't', 'version': '2'},
             'scan': {'classes': {}, 'secrets': 0, 'severities': {}}}
 
@@ -519,7 +521,7 @@ class TestVerdict(Steps):
                             (('cosign', 'executed'), None), (('trivy', 'executed'), '0.0.1'),
                             (('trivy', 'source'), 'NOT_DETERMINED'), (('vulnerability_db', 'source'), 'NOT_DETERMINED'),
                             (('vulnerability_db', 'version'), None), (('vulnerability_db', 'updated_at'), None),
-                            (('vulnerability_db', 'digest'), None), (('scan',), None)):
+                            (('vulnerability_db', 'digest'), 'sha256:' + 'd' * 64), (('scan',), None)):
             with self.subTest(path=path):
                 self.setUp()
                 self.not_concluded(tweak(path, value))
@@ -679,6 +681,7 @@ class TestObservations(Steps):
 
 
 ISOLATED = '/tmp/verifier-synthetic'
+ECHO = {'cosign': ('/bin/echo',), 'trivy': ('/bin/echo',)}
 
 
 def final_seen():
@@ -705,8 +708,9 @@ class WrapperConfinement:
     The wrapper here is /usr/bin/env alone, so the program runs without privileges.
     """
 
-    def __init__(self, rebuild=True, extra=None, override=None, drop=()):
+    def __init__(self, rebuild=True, extra=None, override=None, drop=(), after=(), before=()):
         self.rebuild, self.extra, self.override, self.drop = rebuild, dict(extra or {}), dict(override or {}), drop
+        self.after, self.before = tuple(after), tuple(before)    # stages after the reconstruction / before it
 
     def proven(self):
         return True
@@ -717,7 +721,8 @@ class WrapperConfinement:
         final = {**environment, **self.override, **self.extra}
         for name in self.drop:
             final.pop(name, None)
-        return ['/usr/bin/env', '/usr/bin/env', '-i', *(f'{key}={value}' for key, value in final.items()), *argv]
+        return ['/usr/bin/env', *self.before, '/usr/bin/env', '-i', *(f'{key}={value}' for key, value in final.items()),
+                *self.after, *argv]
 
 
 class TestFinalEnvironmentBoundary(unittest.TestCase):
@@ -733,7 +738,7 @@ class TestFinalEnvironmentBoundary(unittest.TestCase):
         from distroless_factory.adapters.verifier import Tool, ToolCall
         from distroless_factory.drivers.verifier_tools import SubprocessVerifierTools
         self.Tool, self.ToolCall, self.Transport = Tool, ToolCall, SubprocessVerifierTools
-        self.recorder = self.entry.ProofRecorder()
+        self.recorder = self.entry.ProofRecorder(commands=ECHO)
         self.recorder.install()
         self.addCleanup(self.recorder.uninstall)
 
@@ -776,6 +781,29 @@ class TestFinalEnvironmentBoundary(unittest.TestCase):
                 found = self.observe(WrapperConfinement(override=override))
                 self.assertFalse(found['E2'], found)
 
+    def test_the_four_cases_of_the_third_reviewer_and_the_two_readings_of_the_argv(self):
+        # OP 3 on #35/7682409334: each one used to give CONFORM; the tool really receives what these stages leave
+        cases = {
+            'a stage after the reconstruction adds a name': WrapperConfinement(after=('/usr/bin/env', 'SYNTHETIC_AFTER=1')),
+            'a stage after the reconstruction changes the directory': WrapperConfinement(
+                after=('/usr/bin/env', 'HOME=/tmp', 'DOCKER_CONFIG=/tmp')),
+            'a name that is not an identifier': WrapperConfinement(extra={'SYNTHETIC-NAME': '1'}),
+            'a name that is not an identifier, then a common one': WrapperConfinement(
+                extra={'SYNTHETIC-NAME': '1', 'SYNTHETIC_COMMON': '1'}),
+            'a block after the tool': WrapperConfinement(after=('/usr/bin/env', '-i', 'OTHER=2')),
+        }
+        for name, confinement in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                found = self.observe(confinement)
+                self.assertFalse(found['E2'] and found['E3'], found)
+
+    def test_a_reconstruction_before_another_stage_is_not_the_environment_of_the_tool(self):
+        self.setUp()
+        confinement = WrapperConfinement(rebuild=False, before=('/usr/bin/env', '-i', 'PATH=/usr/bin', 'HOME=/x'))
+        found = self.observe(confinement)
+        self.assertFalse(found['E2'] and found['E3'], found)
+
     def test_the_values_of_the_final_environment_are_never_kept(self):
         self.observe(WrapperConfinement())
         text = repr(self.recorder.runs)
@@ -783,30 +811,255 @@ class TestFinalEnvironmentBoundary(unittest.TestCase):
         self.assertNotIn('true', text.replace('True', ''))
 
 
+LOCAL_TOOL = '''import json, sys
+from pathlib import Path
+fixtures, tool, cmd, *args = sys.argv[1:]
+
+
+def load(name):
+    return json.loads((Path(fixtures) / name).read_text())
+
+
+if cmd == 'version':
+    if tool == 'trivy':
+        data = load('trivy-version-with-database.json')
+        data['Version'] = '0.76.2'
+    else:
+        data = load('cosign-version.json')
+        data['gitVersion'] = 'v3.1.3'
+    print(json.dumps(data))
+elif tool == 'trivy' and cmd == 'image':
+    text = (Path(fixtures) / 'trivy-report.json').read_text()
+    text = text.replace('@REFERENCE@', args[-1]).replace('@OS@', 'linux')
+    text = text.replace('@ARCHITECTURE@', args[args.index('--platform') + 1].split('/')[1])
+    data = json.loads(text)
+    data['Results'][0]['Vulnerabilities'] = []
+    print(json.dumps(data))
+else:
+    assert tool == 'cosign' and cmd in ('verify', 'verify-attestation')
+'''
+
+
+class TestIntegratedProjection(Steps):
+    """Codex D on #35 (R3): the REAL projection, log, transport and recorder, with local stand-ins for the tools.
+
+    ``VerifierCallLog``, ``verifier_report``, ``project``, ``ToolsArtifactVerifier``, ``SubprocessVerifierTools`` and the
+    ``ProofRecorder`` are the real ones; only the tools (a local program that prints the pinned versions and a clean scan),
+    the registry (the doubles of the verifier tests) and the confinement (the real wrapper form, unprivileged) are stand-ins.
+    A receipt that cannot be CONFORM from a real run proves nothing, so the positive case goes to the Verdict.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from distroless_factory.adapters.dev_verifier import build_dev_verifier
+        from distroless_factory.adapters.trust_policy import AcceptedSigner
+        from distroless_factory.adapters.verifier import Tool, ToolPins
+        from distroless_factory.adapters.verifier_evidence import project
+        from distroless_factory.adapters.verifier_report import VerifierCallLog
+        from distroless_factory.drivers.verifier_tools import (
+            COSIGN_PIN, NoNetworkNamespaceConfinement, SubprocessVerifierTools, TRIVY_PIN)
+        from tests.unit.adapters.test_trust_policy import IDENTITY, TRUSTED_ROOT, _resolver
+        from tests.unit.adapters.verifier_doubles import DATABASE_DIRECTORY, FIXTURES, Index, destination
+        self.parts = dict(build=build_dev_verifier, signer=AcceptedSigner, Tool=Tool, Pins=ToolPins, project=project,
+                          Log=VerifierCallLog, cosign=COSIGN_PIN, trivy=TRIVY_PIN, Real=NoNetworkNamespaceConfinement,
+                          Transport=SubprocessVerifierTools, identity=IDENTITY, root=TRUSTED_ROOT, resolver=_resolver,
+                          database=DATABASE_DIRECTORY, fixtures=FIXTURES, Index=Index, destination=destination)
+        self.script = self.dir / 'local_tool.py'
+        self.script.write_text(LOCAL_TOOL, encoding='utf-8')
+
+    def prefix(self, tool):
+        return (sys.executable, '-I', '-B', str(self.script), str(self.parts['fixtures']), tool.value)
+
+    def run_real(self, confinement=None, evidence=None):
+        """(exit of the entry, receipt, exit of the Verdict, text of the Verdict) over the real projection."""
+        parts, world = self.parts, self.world
+        Tool = parts['Tool']
+        confinement = confinement or parts['Real'](('/usr/bin/env',), verified=True)
+        commands = {tool.value: self.prefix(tool) for tool in (Tool.COSIGN, Tool.TRIVY)}
+        world.recorder = self.entry.ProofRecorder(commands=commands)
+
+        def compose(invocation):
+            found = world.composed()
+            tools = parts['Transport'](tuple((tool, self.prefix(tool)) for tool in (Tool.COSIGN, Tool.TRIVY)),
+                                       confinement=confinement)
+            built = parts['build'](
+                destinations=(parts['destination'](),), index=parts['Index'](), tools=tools,
+                pins=parts['Pins'](cosign=parts['cosign'], trivy=parts['trivy']), database_directory=parts['database'],
+                accepted_signer=parts['signer'](parts['identity']), manifest_digests=parts['resolver'],
+                local_layout=lambda environment, artifact, digest, platform: '/tmp/synthetic/' + artifact,
+                trust_local_layout=lambda environment, artifact, digest: '/tmp/synthetic/' + artifact + '/' + digest[7:],
+                trusted_root=parts['root'])
+            project = parts['project']
+            channel = (lambda: project(built.records())) if evidence is None else (lambda: evidence(project(built.records())))
+            log = parts['Log'](built, environment=found.configuration.environment, op_id=invocation.op_id, evidence=channel)
+            found.verifier_log = found.ports.verifier = log
+            return found
+        world.compose = compose
+        base = self.dir / f'real-{len(list(self.dir.iterdir()))}'
+        base.mkdir()
+        self.assertEqual(world.run('ready', out=base / 'ready.json'), 0, world.stderr)
+        code = world.run('verify', out=base / 'receipt.json', ready=base / 'ready.json')
+        receipt = json.loads((base / 'receipt.json').read_text()) if (base / 'receipt.json').exists() else None
+        (base / 'c3-verify.exit').write_text(str(code))
+        argv = world.args('ready')
+        env = {'DISPATCH_' + key[2:].upper().replace('-', '_'): value for key, value in zip(argv[1::2], argv[2::2])}
+        env.update(GITHUB_RUN_ID='900', GITHUB_RUN_ATTEMPT='1')
+        from tests.contracts import test_verifier_conformance_workflow as contract
+        program = contract.embedded(contract.step_named(contract.load(contract.TEXT), 'Verdict')['run'])
+        done = subprocess.run([sys.executable, '-I', '-', str(base)], input=program, cwd=str(base), text=True,
+                              capture_output=True, env=env)
+        return code, receipt, done.returncode, done.stdout + done.stderr
+
+    def assertGatesPassedBaseValid(self, receipt):
+        for member in receipt['members']:
+            self.assertEqual(member['gates'], {'SCAN': 'PASSED', 'TRUST': 'PASSED'}, member)
+        self.assertEqual(receipt['verifier']['channel'], 'PROVIDED')
+        for call in receipt['verifier']['calls']:
+            self.assertIsNone(call['evidence']['cause'])
+            self.assertIsNone(call['evidence']['vulnerability_db']['digest'])
+            self.assertEqual(call['evidence']['vulnerability_db']['source'], 'RUNNING_TOOL')
+
+    def test_a_real_run_reaches_the_verdict_with_exit_0_and_keeps_the_digests_of_the_members(self):
+        code, receipt, verdict, text = self.run_real()
+        self.assertEqual((code, receipt['verdict'], verdict), (0, 'CONFORM', 0), text)
+        self.assertEqual({member['artifact']: member['digest'] for member in receipt['members']}, self.world.digests)
+        self.assertGatesPassedBaseValid(receipt)
+        for member in receipt['members']:
+            self.assertEqual(member['evidence'], 'OBSERVED')
+            self.assertTrue(all(member['observations'][name] for name in ('E1', 'E2', 'E3', 'E4', 'E5', 'E6')))
+            self.assertGreaterEqual(min(member['observations']['runs'].values()), 1)
+        self.assertEqual({call['image']['digest'] for call in receipt['verifier']['calls']}, set(self.world.digests.values()))
+
+    def test_the_database_digest_must_be_the_key_present_with_null(self):
+        _code, receipt, _verdict, _text = self.run_real()
+        release = self.world.release
+
+        def judged(change):
+            report = json.loads(json.dumps(receipt['verifier']))
+            change(report)
+            recorder = FakeRecorder()
+            return self.entry.judge(release, report, recorder)
+        self.assertEqual(judged(lambda report: None)[0], 0)
+
+        def database(change):
+            def apply(report):
+                for call in report['calls']:
+                    change(call['evidence']['vulnerability_db'])
+            return apply
+        negatives = {
+            'the key absent': lambda report: database(lambda db: db.pop('digest'))(report),
+            'a digest filled': lambda report: database(lambda db: db.update(digest='sha256:' + 'd' * 64))(report),
+            'the version absent': lambda report: database(lambda db: db.update(version=None))(report),
+            'the update instant absent': lambda report: database(lambda db: db.update(updated_at=None))(report),
+            'the source not the running tool': lambda report: database(lambda db: db.update(source='NOT_DETERMINED'))(report),
+            'a pin that differs': lambda report: [call['evidence']['cosign'].update(pinned='v0.0.1') for call in report['calls']],
+            'a tool read not from the running tool': lambda report: [
+                call['evidence']['trivy'].update(source='NOT_DETERMINED') for call in report['calls']],
+            'the channel incomplete': lambda report: report.update(channel='NOT_PROVIDED'),
+            'a call missing': lambda report: report['calls'].pop(),
+            'a call with a cause': lambda report: report['calls'][0]['evidence'].update(cause='INFRASTRUCTURE'),
+            'the scan counts absent': lambda report: report['calls'][0]['evidence'].update(scan=None),
+            'the digest of an image swapped': lambda report: report['calls'][0]['image'].update(digest='sha256:' + '7' * 64),
+            'a second call of one member': lambda report: report['calls'].append(json.loads(json.dumps(report['calls'][0]))),
+        }
+        for name, change in negatives.items():
+            with self.subTest(case=name):
+                verdict, members = judged(change)
+                self.assertEqual(verdict, 3, (name, members))
+                self.assertTrue(all(status == 'PASSED' for member in members for status in member['gates'].values()
+                                    if status is not None), members)
+
+    def test_a_filled_database_digest_in_a_real_projection_is_not_conform(self):
+        import dataclasses
+
+        def fill(evidences):
+            return tuple(dataclasses.replace(item, vulnerability_db=dataclasses.replace(
+                item.vulnerability_db, digest='sha256:' + 'd' * 64)) for item in evidences)
+        code, receipt, verdict, text = self.run_real(evidence=fill)
+        self.assertEqual((code, receipt['verdict'], verdict != 0), (3, 'NOT_CONCLUDED', True), text)
+        self.assertGatesPassedBaseValid({**receipt, 'verifier': {**receipt['verifier'], 'calls': [
+            {**call, 'evidence': {**call['evidence'], 'vulnerability_db': {**call['evidence']['vulnerability_db'],
+                                                                              'digest': None}}}
+            for call in receipt['verifier']['calls']]}})
+
+    def test_a_divergence_of_the_final_environment_is_not_concluded_with_the_gates_and_the_database_valid(self):
+        cases = {
+            'no reconstruction': WrapperConfinement(rebuild=False),
+            'a name added to the child': WrapperConfinement(extra={'LOCAL_TEST': '1'}),
+            'a name that is not an identifier': WrapperConfinement(extra={'LOCAL-TEST': '1'}),
+            'a name that is not an identifier, then a common one': WrapperConfinement(extra={'LOCAL-TEST': '1', 'LOCAL_X': '1'}),
+            'a directory that is not the isolated one': WrapperConfinement(override={'HOME': '/tmp'}),
+            'a stage after the reconstruction': WrapperConfinement(after=('/usr/bin/env', 'LOCAL_AFTER=1')),
+            'the reconstruction before another stage': WrapperConfinement(
+                rebuild=False, before=('/usr/bin/env', '-i', 'PATH=/usr/bin', 'HOME=/x')),
+        }
+        # a block after the tool is refused by the parser (see TestFinalEnvironmentParser): the stand-in tool here takes
+        # its reference from the last argument, so an extra word would break the call instead of leaving the base valid
+        for name, confinement in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                code, receipt, verdict, text = self.run_real(confinement=confinement)
+                self.assertGatesPassedBaseValid(receipt)
+                self.assertEqual((code, receipt['verdict']), (3, 'NOT_CONCLUDED'), text)
+                self.assertNotEqual(verdict, 0, text)
+                self.assertTrue(all(member['evidence'] == 'NOT_OBSERVED' for member in receipt['members']))
+                self.assertNotIn('LOCAL', json.dumps(receipt))
+
+
 class TestFinalEnvironmentParser(unittest.TestCase):
+    """Codex D on #35 (R2): the argv must END in ``/usr/bin/env -i``, only assignments and the expected command."""
+
+    TOOL = ['/opt/tool', 'verify', '--flag']
+
     def setUp(self):
         self.entry = load('verifier_conformance_entry')
 
-    def test_the_assignments_after_the_last_env_i_up_to_the_tool(self):
-        argv = ['sudo', 'unshare', '/usr/bin/env', '-i', 'A=1', 'B=/x y', '/opt/tool', 'C=not-an-env', '--flag']
-        self.assertEqual(self.entry.final_environment(argv), {'A': '1', 'B': '/x y'})
+    def parse(self, *middle, command=None):
+        command = self.TOOL if command is None else command
+        return self.entry.final_environment(['sudo', 'unshare', *middle, *command], command)
 
-    def test_the_last_reconstruction_wins_never_the_first(self):
-        argv = ['/usr/bin/env', '-i', 'INTERMEDIATE=1', '/usr/bin/env', '-i', 'FINAL=1', '/opt/tool']
-        self.assertEqual(self.entry.final_environment(argv), {'FINAL': '1'})
-        argv = ['/usr/bin/env', '-i', 'FINAL=1', '/opt/tool', '/usr/bin/env', '-i', 'OTHER=2', 'x']
-        self.assertEqual(self.entry.final_environment(argv), {'OTHER': '2'})
+    def test_the_assignments_between_the_reconstruction_and_the_expected_command(self):
+        self.assertEqual(self.parse('/usr/bin/env', '-i', 'A=1', 'B=/x y'), {'A': '1', 'B': '/x y'})
+        self.assertEqual(self.parse('/usr/bin/env', '-i'), {})
 
-    def test_no_reconstruction_has_no_final_environment(self):
-        for argv in (['/opt/tool', 'hello'], [], ['/usr/bin/env', '/opt/tool'], ['env', '-i', 'A=1', 'tool'], ['-i']):
+    def test_every_word_with_an_equal_sign_is_an_assignment_by_the_rule_of_env(self):
+        found = self.parse('/usr/bin/env', '-i', 'A=1', 'B-C=2', 'D=3', '=4')
+        self.assertEqual(found, {'A': '1', 'B-C': '2', 'D': '3', '': '4'})
+
+    def test_a_name_repeated_is_not_a_form_that_can_be_observed(self):
+        self.assertIsNone(self.parse('/usr/bin/env', '-i', 'A=1', 'A=2'))
+
+    def test_a_stage_between_the_reconstruction_and_the_tool_is_not_the_form(self):
+        self.assertIsNone(self.parse('/usr/bin/env', '-i', 'A=1', '/usr/bin/env', 'SYNTHETIC_AFTER=1'))
+        self.assertIsNone(self.parse('/usr/bin/env', '-i', 'A=1', 'sudo'))
+        self.assertIsNone(self.parse('/usr/bin/env', '-i', 'A=1', '/usr/bin/setpriv', '--reuid=1', '--'))
+
+    def test_a_reconstruction_before_another_stage_is_discarded_by_it(self):
+        # the sudo (or any later stage) discards the environment built before it
+        self.assertIsNone(self.entry.final_environment(
+            ['/usr/bin/env', '-i', 'A=1', '/usr/bin/sudo', *self.TOOL], self.TOOL))
+
+    def test_a_block_after_the_tool_is_not_the_form(self):
+        argv = ['/usr/bin/env', '-i', 'A=1', *self.TOOL, '/usr/bin/env', '-i', 'OTHER=2']
+        self.assertIsNone(self.entry.final_environment(argv, self.TOOL))
+        argv = ['/usr/bin/env', '-i', 'A=1', *self.TOOL, 'X=1']
+        self.assertIsNone(self.entry.final_environment(argv, self.TOOL))
+
+    def test_another_executable_or_other_arguments_are_not_the_expected_command(self):
+        argv = ['/usr/bin/env', '-i', 'A=1', '/opt/tool', 'verify', '--other']
+        self.assertIsNone(self.entry.final_environment(argv, self.TOOL))
+        argv = ['/usr/bin/env', '-i', 'A=1', '/opt/another', 'verify', '--flag']
+        self.assertIsNone(self.entry.final_environment(argv, self.TOOL))
+
+    def test_the_last_reconstruction_that_leads_to_the_tool_is_the_one(self):
+        argv = ['/usr/bin/env', '-i', 'INTERMEDIATE=1', '/usr/bin/env', '-i', 'FINAL=1', *self.TOOL]
+        self.assertEqual(self.entry.final_environment(argv, self.TOOL), {'FINAL': '1'})
+
+    def test_no_reconstruction_or_no_command_has_no_final_environment(self):
+        for argv in (self.TOOL, [], ['/usr/bin/env', *self.TOOL], ['env', '-i', 'A=1', *self.TOOL], ['-i', 'A=1', *self.TOOL]):
             with self.subTest(argv=argv):
-                self.assertIsNone(self.entry.final_environment(argv))
-        self.assertEqual(self.entry.final_environment(['/usr/bin/env', '-i', '/opt/tool']), {})   # an empty environment
-
-    def test_a_token_that_is_not_a_name_ends_the_assignments(self):
-        argv = ['/usr/bin/env', '-i', 'A=1', 'B-C=2', 'D=3', '/opt/tool']
-        self.assertEqual(self.entry.final_environment(argv), {'A': '1'})
-        self.assertEqual(self.entry.final_environment(['/usr/bin/env', '-i', '=1', 'A=2', '/opt/tool']), {})
+                self.assertIsNone(self.entry.final_environment(argv, self.TOOL))
+        self.assertIsNone(self.entry.final_environment(['/usr/bin/env', '-i', 'A=1'], []))
 
 
 class TestProofRecorderEdges(unittest.TestCase):
@@ -844,7 +1097,7 @@ class TestProofRecorder(unittest.TestCase):
         from distroless_factory.drivers.verifier_tools import SubprocessVerifierTools
         self.Tool, self.ToolCall, self.Transport = Tool, ToolCall, SubprocessVerifierTools
         self.original = SubprocessVerifierTools.run
-        self.recorder = self.entry.ProofRecorder()
+        self.recorder = self.entry.ProofRecorder(commands=ECHO)
 
     def tearDown(self):
         self.recorder.uninstall()

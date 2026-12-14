@@ -353,8 +353,11 @@ def observed(evidence):
     """True when one call's evidence shows the guarantees of the verification were OBSERVED (CL-14 section 5.3).
 
     The evidence is the document of the call (``VerifierCallLog.report``): no cause of indeterminacy, cosign and Trivy
-    read from the running tool at their pin, the vulnerability database identified (version, update instant and digest),
-    and the scan counts present. Anything absent, null or different is not an observation.
+    read from the running tool at their pin, the vulnerability database identified as the contract identifies it (CL-14
+    section 4.3 and R-1; CL-09 C-6 (b)): read from the running tool, with a version and an update instant, and the key
+    ``digest`` PRESENT with the value null (the verifier never emits a digest of the database; one that is filled is not an
+    observation of this verifier), ``downloaded_at`` optional, and the scan counts present. Anything absent or different
+    is not an observation.
     """
     if not isinstance(evidence, dict) or evidence.get('cause') is not None:
         return False
@@ -365,7 +368,8 @@ def observed(evidence):
             return False
     database = evidence.get('vulnerability_db')
     if not isinstance(database, dict) or database.get('source') != 'RUNNING_TOOL' \
-            or any(database.get(key) is None for key in ('version', 'updated_at', 'digest')):
+            or any(database.get(key) is None for key in ('version', 'updated_at')) \
+            or 'digest' not in database or database['digest'] is not None:
         return False
     return isinstance(evidence.get('scan'), dict)
 
@@ -381,24 +385,34 @@ SECRET_PATTERN = re.compile(
 PROOFS = ('E1', 'E2', 'E3', 'E4', 'E5')
 
 
-def final_environment(argv):
-    """The environment the tool gets: the ``K=V`` after the LAST ``/usr/bin/env -i`` of its command, or None without one.
+def final_environment(argv, command):
+    """The environment the tool gets, or None when the command does not end exactly in the reconstruction.
 
     The transport builds an environment for the process that starts the wrapper, and the wrapper (``sudo``, ``unshare``,
-    ``setpriv``) discards it; ``env -i K=V ...`` after the drop of uid is what the tool really gets (CL-14 E-2 and E-3).
-    A command with no such reconstruction has no observable final environment, so nothing is observed.
+    ``setpriv``) discards it; ``/usr/bin/env -i K=V ...`` after the drop of uid is what the tool really gets (CL-14 E-2
+    and E-3). ``command`` is the expected tool command: the executable and the arguments of the call itself. The argv
+    must END with ``/usr/bin/env -i``, then only assignments, then exactly ``command``. By the rule of ``env``, every word
+    with ``=`` is an assignment, whatever its name (``B-C=1`` too); a stage between the reconstruction and the tool, a
+    block after the tool, a repeated name, or a reconstruction before another stage (the ``sudo`` discards it) is not that
+    form, so nothing is observed. The names and values are returned only to be judged, never kept.
     """
-    argv = list(argv)
-    for index in range(len(argv) - 2, -1, -1):
-        if argv[index] == '/usr/bin/env' and argv[index + 1] == '-i':
-            found = {}
-            for item in argv[index + 2:]:
-                name, separator, value = item.partition('=')
-                if not separator or not name.isidentifier() or item.startswith('/'):
-                    break
-                found[name] = value
-            return found
-    return None
+    argv, command = list(argv), list(command)
+    if not command or argv[len(argv) - len(command):] != command:
+        return None
+    before = argv[:len(argv) - len(command)]
+    for index in range(len(before) - 2, -1, -1):
+        if before[index] == '/usr/bin/env' and before[index + 1] == '-i':
+            words = before[index + 2:]
+            break
+    else:
+        return None
+    found = {}
+    for word in words:
+        name, separator, value = word.partition('=')
+        if not separator or name in found:
+            return None
+        found[name] = value
+    return found
 
 
 class ProofRecorder:
@@ -424,10 +438,21 @@ class ProofRecorder:
     word of the transport about the namespace, which the workflow proves apart (the isolation file).
     """
 
-    def __init__(self):
+    def __init__(self, commands=None):
+        """``commands``: tool name -> the executable (and prefix) the transport runs; by default the ones the composition
+        installs (VERIFIER_COSIGN_PATH and VERIFIER_TRIVY_PATH)."""
         self.runs = {}
         self._key = None
         self._restore = None
+        self._commands = None if commands is None else {name: tuple(prefix) for name, prefix in commands.items()}
+
+    def command_of(self, call):
+        """The command the transport must have run for ``call``: its executable and the arguments of the call itself."""
+        if self._commands is None:
+            from distroless_factory.composition import VERIFIER_COSIGN_PATH, VERIFIER_TRIVY_PATH
+            self._commands = {'cosign': (VERIFIER_COSIGN_PATH,), 'trivy': (VERIFIER_TRIVY_PATH,)}
+        prefix = self._commands.get(call.tool.value)
+        return None if prefix is None else (*prefix, *call.arguments)
 
     def begin(self, artifact, digest):
         self._key = (artifact, digest)
@@ -471,7 +496,8 @@ class ProofRecorder:
             real = subprocess.run
 
             def spy(argv, *args, **kwargs):
-                seen['final'] = final_environment(argv)
+                command = recorder.command_of(call)
+                seen['final'] = None if command is None else final_environment(argv, command)
                 seen['stdin'] = kwargs.get('stdin') is subprocess.DEVNULL
                 seen['dir'] = kwargs.get('cwd')
                 return real(argv, *args, **kwargs)
