@@ -97,7 +97,7 @@ class RealTree(unittest.TestCase):
         self.assertGreaterEqual(len(MATRIX['workflows']), 17)
         status, _, hom_names = hom_inventory(CONTRACT_TEXT)
         installed_hom = len(hom_names) if status == 'instalado' else 0
-        self.assertEqual(len(workflow_writers(WORKFLOWS)[0]), 16 + installed_hom)
+        self.assertEqual(len(workflow_writers(WORKFLOWS)[0]), 17 + installed_hom)
         planned = [entry['file'] for item in MATRIX['functions'] for entry in item.get('planned_workflows', [])]
         expected = [] if status == 'instalado' else [name + '.yml' for name in hom_names]
         self.assertEqual(sorted(planned), sorted(expected))
