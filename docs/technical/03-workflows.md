@@ -843,6 +843,18 @@ malformada de outra unidade segue `POLICY_NOT_READ`.
 `policies/promotion/DEV.json` (nenhuma promoção a elege), e a base da unidade deixa de ter entrada de política. A unidade **não** sai do catálogo, das receitas, da rota alternativa nem de `infra/catalog/artifacts.json`
 (tirá-la desse arquivo faz o plano de IaC destruir os repositórios ECR): isso é a F3, ato do Owner depois da F2.
 
+**O escopo da avaliação (F1 da #31, `SCOPE_VERSION` 1).** O avaliador (`pipeline/scripts/cycle_schedule.py`) e o classificador (`tools/cycle_classifier/classify.py`) carregam a mesma versão
+de escopo e a mesma **tabela única de unidades com estado declarado** (`DECLARED_STATES`: unidade, estado, referência da ratificação e motivo), mais a lista de estados que tiram a unidade do conjunto avaliado
+(`OUT_OF_SCOPE_STATES`, hoje só `WITHDRAWN`). A regra lê a tabela e não tem caso escrito para uma unidade: o próximo estado declarado é uma linha a mais nos dois lados. Uma unidade cujo estado está fora de
+escopo (hoje a `go1-25`) **não é linha da avaliação**: não decide, não entra em nenhuma contagem do veredito, e o par estrutural dela (`pipeline/cycle-schedule-structural.json`, que não muda) deixa de ser listado em
+`structural_not_evaluated`. O registro grava o bloco `scope` (`version` e `declared`, cada item com `unit`, `state`, `reference` e `reason`), então a trilha continua dizendo qual unidade ficou de fora e por quê.
+Uma unidade **sem** estado declarado mantém as regras de sempre: HOLD, DEFERRED (`SUPPORT_DECISION_PENDING` inclusive) e STRUCTURAL_ONLY continuam impedindo o `NO_CHANGE` global.
+
+O classificador só chama `NO_CHANGE` de `NOTHING_TO_DO` para o catálogo inteiro: as linhas mais as unidades fora de escopo da tabela precisam ser exatamente o catálogo, e o `scope` precisa ser da versão e da tabela dele.
+Sem `scope`, vale a avaliação do catálogo inteiro. Outra versão dá `INCONCLUSIVE` com `NO_CHANGE_SCOPE_VERSION_DIFFERS`; outra tabela, `NO_CHANGE_SCOPE_DISAGREES`; uma unidade fora de escopo que também é linha,
+`NO_CHANGE_SCOPE_DISAGREES_WITH_ROWS`. Mudar a tabela ou a regra exige mudar a versão nos dois. **Isto não cumpre o critério 3 da #240:** `NOTHING_TO_DO` continua exigindo um slot natural, com o recibo
+de zero despacho e zero efeito.
+
 **As origens aprovadas do gate de rota (#239, D59 §7).** O gate de rota do #216 (`route_select.classify`) lê uma declaração da origem
 do runtime de cada unidade e a confere contra as receitas; sem ela, uma unidade cujas receitas usam pacotes da Factory (uma rota) é
 recusada como "declarada wolfi" (`ROUTE_GATE_REFUSED`). A declaração é `pipeline/route-origins.json` (o formato do `route_select`,

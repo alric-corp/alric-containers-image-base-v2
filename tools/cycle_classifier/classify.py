@@ -10,7 +10,9 @@ Output, one class for the whole input, with the reasons that decided it:
 
 * ``HEALTHY_DEV_HOM``: the DEV cycle is COMPLETE (every stage of the chain succeeded) and the HOM result is PROMOTED with a
   CONFIRMED effect, and the HOM result is bound to that DEV cycle (same sha, same unit, its child is that run).
-* ``NOTHING_TO_DO``: the evaluation is NO_CHANGE for every unit, with no write and no dispatch.
+* ``NOTHING_TO_DO``: the evaluation is NO_CHANGE for every unit of the catalog, with no write and no dispatch. The units with a declared
+  state out of scope (``DECLARED_STATES``, F1 of #31) are not rows of the evaluation: the record names them under ``scope`` with its version, and this
+  module accepts them only when the version and the table are the ones it carries. Any other scope is INCONCLUSIVE.
 * ``LEGITIMATE_HOLD``: the system stopped on purpose, with a code known as a closed stop, no stage run failed and no write
   happened where the report says it must not.
 * ``MANUAL_CONCURRENCY``: another flow holds the destination or the slot (a foreign run in flight, a lock, another path).
@@ -77,6 +79,12 @@ HOM_REPORT_MEMBER = 'promotion.json'
 # develop d85224be; a unit added there is refused as unknown until it is added here (fail closed). Upgrade: read the catalog.
 CATALOG_RUNTIMES = frozenset({'dotnet10', 'go1-25', 'go1-26', 'go1-27', 'java21', 'java25', 'nodejs22', 'nodejs24',
                               'nodejs26', 'python3-13', 'python3-14', 'python3-15'})
+# The scope of an evaluation (F1 of #31). The same version, the same table and the same out-of-scope states as ``SCOPE_VERSION``, ``DECLARED_STATES``
+# and ``OUT_OF_SCOPE_STATES`` of pipeline/scripts/cycle_schedule.py (a test equates them): a NO_CHANGE record whose scope is of another version or lists
+# another table is never NOTHING_TO_DO. A next declared state is one more row here and there. Change the table or the rule, change the version in both.
+SCOPE_VERSION = 1
+OUT_OF_SCOPE_STATES = ('WITHDRAWN',)
+DECLARED_STATES = {'go1-25': ('WITHDRAWN', '#36/7594327722')}      # unit -> (state, where the Owner ratified it: P2.1 of OD-R140)
 HOM_KNOWN_EFFECTS = ('NONE', 'LOCK_ONLY', 'APPROVAL_ONLY')   # an effect read: the others are UNKNOWN or not a HOLD's
 HOM_CONCURRENCY = frozenset({'HOM_DESTINATION_PENDING', 'HOM_DESTINATION_LOCK_ACTIVE', 'HOM_OPERATION_ALREADY_SUBMITTED',
                              'HOM_APPROVAL_ALREADY_EXISTS'})
@@ -309,12 +317,37 @@ def _decision(doc):
             # a known block of a unit the evaluation did not reach is work outside it (the producer always writes the list,
             # so a missing or malformed one proves nothing): the report cannot call the cycle idle
             return _verdict(INCONCLUSIVE, (None, 'NO_CHANGE_WITH_UNITS_NOT_EVALUATED'), **notes)
-        if set(names) != CATALOG_RUNTIMES:
+        left_out = _left_out(doc.get('scope'))
+        if isinstance(left_out, str):
+            # the units the evaluation left out are told by a scope this module does not carry: it proves nothing about them
+            return _verdict(INCONCLUSIVE, (None, left_out), **notes)
+        if set(names) & left_out:
+            return _verdict(INCONCLUSIVE, (None, 'NO_CHANGE_SCOPE_DISAGREES_WITH_ROWS'), **notes)
+        if set(names) | left_out != CATALOG_RUNTIMES:
             # a subset keeps its local NO_CHANGE, but it proves nothing about the units left out
             return _verdict(INCONCLUSIVE, (None, 'NO_CHANGE_FOR_PART_OF_THE_CATALOG'),
-                            missing=sorted(CATALOG_RUNTIMES - set(names)), **notes)
-        return _verdict(NOTHING_TO_DO, 'NO_CHANGE', **notes)
+                            missing=sorted(CATALOG_RUNTIMES - set(names) - left_out), **notes)
+        return _verdict(NOTHING_TO_DO, 'NO_CHANGE', left_out=sorted(left_out), **notes)
     return _verdict(INCONCLUSIVE, (None, f'EVALUATION_{decision}_IS_NOT_A_FINISHED_CYCLE'), **notes)
+
+
+def _left_out(scope):
+    """The units a NO_CHANGE evaluation left out of its rows, or the code that says why its scope cannot be trusted.
+
+    No ``scope`` is the evaluation of the whole catalog (no unit left out). A scope is accepted only of this module's version and with
+    exactly this module's table, each unit with its state, reference and a reason: any other is a code, and the verdict is INCONCLUSIVE.
+    The units left out are the ones whose state is out of scope."""
+    if scope is None:
+        return set()
+    if not isinstance(scope, dict) or type(scope.get('version')) is not int or scope['version'] != SCOPE_VERSION:
+        return 'NO_CHANGE_SCOPE_VERSION_DIFFERS'
+    rows = scope.get('declared')
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and set(r) == {'unit', 'state', 'reference', 'reason'}
+                                              and isinstance(r['reason'], str) and r['reason'] for r in rows):
+        return 'NO_CHANGE_SCOPE_DISAGREES'
+    if sorted((r['unit'], r['state'], r['reference']) for r in rows) != sorted((u, s, r) for u, (s, r) in DECLARED_STATES.items()):
+        return 'NO_CHANGE_SCOPE_DISAGREES'
+    return {unit for unit, (state, _) in DECLARED_STATES.items() if state in OUT_OF_SCOPE_STATES}
 
 
 def _cycle(doc):

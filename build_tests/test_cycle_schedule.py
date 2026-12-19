@@ -48,6 +48,14 @@ spec = importlib.util.spec_from_file_location('cycle_schedule', SCRIPT)
 schedule = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(schedule)
 runner, adapter, facts, route = schedule.runner, schedule.adapter, schedule.facts, schedule.route
+# F1 of #31: the evaluator leaves the units with a declared state out of scope (``schedule.DECLARED_STATES``) out of its rows. This module has its own copy of the
+# evaluator, so the table is emptied here: every test below is the evaluator of a unit with no declared withdrawal, whose rules did not change, and
+# go1-25 is one more such unit in them. setUpModule empties the table and tearDownModule restores it, so the table is empty only while the tests of
+# this module run; WithdrawnScopeTests puts the declared table back, for its own tests only.
+DECLARED = {unit: dict(entry) for unit, entry in schedule.DECLARED_STATES.items()}
+_classifier_spec = importlib.util.spec_from_file_location('cycle_classifier_of_the_scope', ROOT / 'tools/cycle_classifier/classify.py')
+classifier = importlib.util.module_from_spec(_classifier_spec)
+_classifier_spec.loader.exec_module(classifier)
 # The tests sign their Wolfi index with a throwaway key (support_signed_index), so the evaluator reads the public half of it from
 # here; the constant of the real key is pinned by test_cycle_necessity and the real index was verified by the local evaluation.
 REAL_WOLFI_KEY_PATH = schedule.necessity.WOLFI_KEY_PATH
@@ -83,6 +91,15 @@ def tree_reader():
     """The reader of this checkout, with the policy of ``whole_catalog_policy``."""
     base = ORIGINAL_READER(ROOT)
     return lambda path: whole_catalog_policy(path, base(path))
+
+
+def setUpModule():
+    schedule.DECLARED_STATES.clear()
+
+
+def tearDownModule():
+    schedule.DECLARED_STATES.clear()
+    schedule.DECLARED_STATES.update(DECLARED)
 
 
 def real_reader():
@@ -2977,7 +2994,7 @@ class DeadlineTests(unittest.TestCase):
     def test_an_error_nothing_caught_is_the_record_UNEXPECTED_ERROR_printed_and_exit_3(self):
         def boom(self_):
             raise ZeroDivisionError('a defect in the evaluation')
-        for name, replacement in (('run', boom), ('_verdict', staticmethod(lambda *args: 1 / 0))):
+        for name, replacement in (('run', boom), ('_verdict', staticmethod(lambda *args, **kwargs: 1 / 0))):
             with self.subTest(patched=name), tempfile.TemporaryDirectory() as folder, \
                     unittest.mock.patch.object(schedule.Evaluation, name, replacement):
                 code, out, err, record = self.run_main(folder, Sim(), Clock())
@@ -3260,7 +3277,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(record['schema_version'], 1)
         self.assertEqual(set(record), {'record', 'schema_version', 'repository', 'mode', 'evaluation', 'parameters',
                                        'structural_table', 'origins', 'baselines', 'gates', 'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified', 'trigger',
-                                   'admission'})
+                                   'admission', 'scope'})
         self.assertEqual(record['evaluation'], {'run_id': RUN, 'attempt': '1', 'sha': NEW, 'evaluated_at': '2026-11-24T00:40:00Z',
                                                 'window': {'id': '2026-11-24T00:00:00Z', 'seconds': 86400}})
 
@@ -6469,6 +6486,180 @@ class SlotAdmissionTests(unittest.TestCase):
                 code, receipt, record, told, err = self.second(sim)
                 self.assertEqual((code, receipt), (3, None), err)
                 self.assertEqual(record['admission']['code'], f'SCHEDULE_ADMISSION_{kind}')
+
+
+class WithdrawnScopeTests(unittest.TestCase):
+    """F1 of #31 (admitted at #31/7683127876): a unit with a declared withdrawal is out of the set the evaluation decides, the record lists it
+    with the reason, and the classifier takes NO_CHANGE for the catalog only with the same version and table. A unit with no declared
+    withdrawal keeps its rules."""
+
+    GATE = {'state': 'OK', 'code': None}
+
+    def setUp(self):
+        schedule.DECLARED_STATES.update(DECLARED)
+        self.addCleanup(schedule.DECLARED_STATES.clear)
+
+    def declared_units(self):
+        return sorted(DECLARED)
+
+    def kept(self):
+        return [unit for unit in UNITS if unit not in DECLARED]
+
+    @staticmethod
+    def no_change(names):
+        return [{'unit': name, 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'reasons': [], 'dedup_key': None, 'data': {}} for name in names]
+
+    def document(self, rows, table, left_out, scope):
+        """What the clock records for ``rows``: the verdict is the evaluator's own (``Evaluation._verdict``), the rest is the shape the classifier reads."""
+        verdict = schedule.Evaluation._verdict(rows, [], frozenset(table), True, None, left_out=frozenset(left_out))
+        return {'record': classifier.DECISION, 'schema_version': 1, 'mode': 'evaluate', 'admission': {'state': 'ADMITTED'},
+                'gates': {name: dict(self.GATE) for name in ('develop', 'ci', 'active_runs')}, 'schedule': dict(self.GATE),
+                'trigger': {'event': 'schedule', 'late_start': False}, 'units': rows, 'writes': {'performed': False, 'dispatches': 0},
+                'verdict': verdict, 'scope': scope}
+
+    def scope(self):
+        return evaluation(Sim(), ())._scope()
+
+    def test_the_table_the_version_the_policy_and_the_classifier_say_the_same_thing(self):
+        self.assertEqual(sorted(DECLARED), ['go1-25'])
+        self.assertEqual((schedule.SCOPE_VERSION, {unit: entry['reference'] for unit, entry in DECLARED.items()}),
+                         (classifier.SCOPE_VERSION, {unit: row[1] for unit, row in classifier.DECLARED_STATES.items()}))
+        self.assertEqual({unit: row['state'] for unit, row in DECLARED.items()}, {unit: row[0] for unit, row in classifier.DECLARED_STATES.items()})
+        self.assertEqual(schedule.OUT_OF_SCOPE_STATES, classifier.OUT_OF_SCOPE_STATES)
+        for unit, entry in DECLARED.items():
+            with self.subTest(unit):
+                self.assertRegex(entry['reference'], r'#[1-9][0-9]*/[1-9][0-9]*')
+                self.assertTrue(entry['reason'])
+        policy = json.loads((ROOT / POLICY).read_text(encoding='utf-8'))
+        self.assertEqual([unit for unit in UNITS if unit not in {entry['unit'] for entry in policy['units']}], sorted(DECLARED))
+        # the unit stays in the catalog and in the IaC catalog: taking it out of the latter destroys its ECR repositories (F3, the Owner's)
+        artifacts = json.loads((ROOT / 'infra/catalog/artifacts.json').read_text(encoding='utf-8'))
+        self.assertTrue(all(unit in json.dumps(artifacts) for unit in DECLARED))
+
+    def test_a_declared_unit_is_not_a_row_and_the_record_lists_it_with_the_reason(self):
+        record = evaluate(Sim(), ())
+        self.assertEqual([item['unit'] for item in record['units']], self.kept())
+        self.assertEqual(record['scope'], {'version': schedule.SCOPE_VERSION, 'declared': [
+            {'unit': unit, 'state': DECLARED[unit]['state'], 'reference': DECLARED[unit]['reference'], 'reason': DECLARED[unit]['reason']}
+            for unit in self.declared_units()]})
+        self.assertEqual(sum(record['verdict']['counts'].values()), len(self.kept()))
+        self.assertEqual(record['budget']['units']['requested'], len(self.kept()))
+        self.assertNotIn('go1-25', json.dumps(record['verdict']))
+
+    def test_the_trail_keeps_the_pair_of_the_declared_unit_but_does_not_call_it_not_evaluated(self):
+        record = evaluate(Sim(), ())
+        self.assertIn('go1-25', {pair['unit'] for pair in record['structural_table']['pairs']})
+        self.assertEqual(record['verdict']['structural_not_evaluated'], [])
+
+    def test_the_rule_reads_the_table_a_next_unit_is_one_more_row_and_a_state_out_of_scope_decides_it(self):
+        extra = {'reference': '#36/1', 'reason': 'a next declared unit'}
+        schedule.DECLARED_STATES['nodejs22'] = dict(extra, state='WITHDRAWN')
+        record = evaluate(Sim(), ())
+        self.assertEqual([item['unit'] for item in record['units']], [unit for unit in self.kept() if unit != 'nodejs22'])
+        self.assertEqual([item['unit'] for item in record['scope']['declared']], ['go1-25', 'nodejs22'])
+        schedule.DECLARED_STATES['nodejs22'] = dict(extra, state='OBSERVED')      # declared, and not a state out of scope: still a row
+        record = evaluate(Sim(), ())
+        self.assertEqual([item['unit'] for item in record['units']], self.kept())
+        self.assertEqual([(item['unit'], item['state']) for item in record['scope']['declared']], [('go1-25', 'WITHDRAWN'), ('nodejs22', 'OBSERVED')])
+
+    def test_a_declared_unit_asked_for_by_name_is_still_left_out_and_listed(self):
+        record = evaluate(Sim(), ('go1-25', 'python3-13'))
+        self.assertEqual([item['unit'] for item in record['units']], ['python3-13'])
+        self.assertEqual([item['unit'] for item in record['scope']['declared']], ['go1-25'])
+
+    def test_with_no_declared_withdrawal_the_unit_is_a_row_again_and_the_scope_lists_nothing(self):
+        schedule.DECLARED_STATES.clear()
+        record = evaluate(Sim(), ())
+        self.assertEqual([item['unit'] for item in record['units']], list(UNITS))
+        self.assertEqual(record['scope'], {'version': schedule.SCOPE_VERSION, 'declared': []})
+
+    def test_without_a_declared_withdrawal_a_deferred_a_hold_and_a_structural_block_still_stop_no_change(self):
+        schedule.DECLARED_STATES.clear()
+        rows = self.no_change(UNITS)
+        pair = frozenset({('go1-25', 'BASELINE_EXPIRED')})
+        deferred = [dict(row, decision='DEFERRED', code='SUPPORT_DECISION_PENDING') if row['unit'] == 'go1-25' else row for row in rows]
+        held = [dict(row, decision='HOLD', code='BASELINE_EXPIRED') if row['unit'] == 'go1-25' else row for row in rows]
+        for label, units, table, decision in (('deferred', deferred, pair, 'DEFERRED'), ('structural', held, pair, 'STRUCTURAL_ONLY'),
+                                              ('hold', held, frozenset(), 'HOLD'), ('nothing', rows, pair, 'NO_CHANGE')):
+            with self.subTest(label):
+                self.assertEqual(schedule.Evaluation._verdict(units, [], table)['decision'], decision)
+
+    def test_the_pair_of_a_unit_that_is_neither_declared_nor_evaluated_is_still_not_evaluated(self):
+        rows = self.no_change(self.kept())
+        pair = frozenset({('go1-25', 'BASELINE_EXPIRED')})
+        self.assertEqual(schedule.Evaluation._verdict(rows, [], pair)['structural_not_evaluated'], [{'unit': 'go1-25', 'code': 'BASELINE_EXPIRED'}])
+        self.assertEqual(schedule.Evaluation._verdict(rows, [], pair, left_out=frozenset(DECLARED))['structural_not_evaluated'], [])
+
+    def real_tree(self):
+        """``local`` of the real checkout, byte for byte: the policy without go1-25 and the structural table and baseline evidence as they are, with no
+        reinsertion (the whole_catalog_policy of the rules above is switched off in the test that uses it)."""
+        return ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)
+
+    def test_the_real_tree_whole_is_evaluated_without_the_declared_unit_up_to_the_verdict_and_the_scope(self):
+        policy = json.loads((ROOT / POLICY).read_text(encoding='utf-8'))
+        self.assertNotIn('go1-25', {entry['unit'] for entry in policy['units']})
+        with unittest.mock.patch.dict(globals(), {'whole_catalog_policy': lambda path, data: data}):
+            record = evaluate(Sim(), (), local=self.real_tree())
+            self.assertEqual([item['unit'] for item in record['units']], self.kept())
+            self.assertEqual([item['unit'] for item in record['scope']['declared']], ['go1-25'])
+            self.assertNotIn('UNIT_NOT_IN_POLICY', json.dumps(record['verdict']))
+            self.assertEqual(record['verdict']['structural_not_evaluated'], [])
+            self.assertIn('go1-25', {pair['unit'] for pair in record['structural_table']['pairs']})
+            # the same tree with no declared withdrawal: the unit is a row and the policy does not list it
+            schedule.DECLARED_STATES.clear()
+            legacy = evaluate(Sim(), (), local=self.real_tree())
+            self.assertEqual(unit_of(legacy, 'go1-25')['code'], 'UNIT_NOT_IN_POLICY')
+            self.assertEqual(legacy['verdict']['decision'], 'HOLD')
+
+    def test_the_classifier_reads_the_real_tree_record_and_its_scope(self):
+        with unittest.mock.patch.dict(globals(), {'whole_catalog_policy': lambda path, data: data}):
+            record = evaluate(Sim(), (), local=self.real_tree())
+        result = classifier.classify(record)
+        self.assertNotIn('UNIT_NOT_IN_POLICY', json.dumps(result['reasons']))
+        # the same real record, every row proved unchanged and the gates read: the verdict of the evaluator over the real table
+        rows = self.no_change(self.kept())
+        pairs = {(pair['unit'], pair['code']) for pair in record['structural_table']['pairs']}
+        self.assertIn(('go1-25', 'BASELINE_EXPIRED'), pairs)
+        pairs = {pair for pair in pairs if pair[0] in UNITS}
+        done = dict(self.document(rows, pairs, DECLARED, record['scope']), structural_table=record['structural_table'])
+        self.assertEqual(done['verdict']['structural_not_evaluated'], [])
+        self.assertEqual(classifier.classify(done)['class'], classifier.NOTHING_TO_DO)
+        self.assertEqual(classifier.classify(dict(done, scope=None))['reasons'], [[None, 'NO_CHANGE_FOR_PART_OF_THE_CATALOG']])
+
+    def test_the_producer_and_the_classifier_of_the_same_version_say_nothing_to_do_and_the_trail_keeps_the_unit(self):
+        rows = self.no_change(self.kept())
+        result = classifier.classify(self.document(rows, {('go1-25', 'BASELINE_EXPIRED')}, DECLARED, self.scope()))
+        self.assertEqual(result['class'], classifier.NOTHING_TO_DO)
+        self.assertEqual(result['documents'][0]['left_out'], sorted(DECLARED))
+
+    def test_a_record_of_another_version_is_never_nothing_to_do_whichever_side_moved(self):
+        rows = self.no_change(self.kept())
+        for side, patched in (('producer', schedule), ('classifier', classifier)):
+            with self.subTest(side), unittest.mock.patch.object(patched, 'SCOPE_VERSION', schedule.SCOPE_VERSION + 1):
+                scope = self.scope()
+                result = classifier.classify(self.document(rows, {('go1-25', 'BASELINE_EXPIRED')}, DECLARED, scope))
+                self.assertEqual((result['class'], result['reasons']), (classifier.INCONCLUSIVE, [[None, 'NO_CHANGE_SCOPE_VERSION_DIFFERS']]))
+
+    def test_a_record_of_another_table_is_never_nothing_to_do(self):
+        rows = self.no_change(self.kept())
+        scope = self.scope()
+        for label, change in (('reference', lambda s: s['declared'][0].update(reference='#36/1')), ('unit', lambda s: s['declared'][0].update(unit='nodejs22')),
+                              ('state', lambda s: s['declared'][0].update(state='OBSERVED')),
+                              ('empty', lambda s: s.update(declared=[])), ('reason', lambda s: s['declared'][0].update(reason=''))):
+            with self.subTest(label):
+                other = copy.deepcopy(scope)
+                change(other)
+                result = classifier.classify(self.document(rows, {('go1-25', 'BASELINE_EXPIRED')}, DECLARED, other))
+                self.assertEqual((result['class'], result['reasons']), (classifier.INCONCLUSIVE, [[None, 'NO_CHANGE_SCOPE_DISAGREES']]))
+
+    def test_a_record_that_leaves_a_unit_out_with_no_scope_is_a_part_of_the_catalog(self):
+        rows = self.no_change(self.kept())
+        result = classifier.classify(self.document(rows, set(), set(), None))
+        self.assertEqual((result['class'], result['reasons']), (classifier.INCONCLUSIVE, [[None, 'NO_CHANGE_FOR_PART_OF_THE_CATALOG']]))
+
+    def test_a_legacy_record_of_the_whole_catalog_and_no_scope_stays_nothing_to_do(self):
+        result = classifier.classify(self.document(self.no_change(UNITS), set(), set(), None))
+        self.assertEqual(result['class'], classifier.NOTHING_TO_DO)
 
 
 if __name__ == '__main__':
