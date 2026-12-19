@@ -68,11 +68,28 @@ CATALOG = tuple((unit, (unit, unit + '-dev')) for unit in UNITS)
 ORIGINAL_READER = schedule.facts._reader
 
 
+def whole_catalog_policy(path, data):
+    """F1 of #31: go1-25 has a declared withdrawal and no entry in the real policy, and this evaluator still decides every unit of the
+    catalog, so the entry is put back where it would be; the tree is read as it is only by the tests of the withdrawal."""
+    if path != 'policies/promotion/DEV.json' or data is None:
+        return data
+    document = json.loads(data)
+    if all(item['unit'] != 'go1-25' for item in document['units']):
+        document['units'].insert(1, {'unit': 'go1-25', 'members': ['go1-25', 'go1-25-dev']})
+    return json.dumps(document).encode()
+
+
+def tree_reader():
+    """The reader of this checkout, with the policy of ``whole_catalog_policy``."""
+    base = ORIGINAL_READER(ROOT)
+    return lambda path: whole_catalog_policy(path, base(path))
+
+
 def real_reader():
     """The reader of this checkout with the file of the baseline evidence **empty**: the tests of the evaluator do not depend on the real
     entries of ``pipeline/cycle-baselines.json`` (a unit baselined by evidence there is not a unit with no baseline here). What the repository
     carries is told by RepositoryBaselineTests, with its own evaluation of the real tree."""
-    base = ORIGINAL_READER(ROOT)
+    base = tree_reader()
     empty = json.dumps({'schema_version': 1, 'kind': 'cycle-baselines', 'max_age_days': 80, 'baselines': []}).encode()
 
     def read(path):
@@ -380,7 +397,7 @@ class Sim:
             return (404, {'message': 'Not Found'}) if value is None else (200, file_body(value))
         real = ROOT / path
         if real.is_file():
-            return 200, file_body(real.read_bytes())
+            return 200, file_body(whole_catalog_policy(path, real.read_bytes()))
         if real.is_dir():
             return 200, [{'name': item.name, 'type': 'dir' if item.is_dir() else 'file'} for item in sorted(real.iterdir())]
         return 404, {'message': 'Not Found'}
@@ -5017,13 +5034,13 @@ class RepositoryBaselineTests(unittest.TestCase):
              'python3-15': '806ba7b1ecb664508302889e68fea448a3a40a91bd05368add35eb424d162e4a'}          # the digests the listings gave
 
     def entries(self):
-        loaded = schedule.baseline_evidence.load(ORIGINAL_READER(ROOT)(schedule.baseline_evidence.PATH), UNITS, schedule.route.factory_packages())
+        loaded = schedule.baseline_evidence.load(tree_reader()(schedule.baseline_evidence.PATH), UNITS, schedule.route.factory_packages())
         self.assertEqual(loaded['errors'], {})
         return loaded
 
     @staticmethod
     def table():
-        return json.loads(ORIGINAL_READER(ROOT)(schedule.STRUCTURAL_PATH))
+        return json.loads(tree_reader()(schedule.STRUCTURAL_PATH))
 
     @staticmethod
     def index_source(entry, now=None):
@@ -5073,7 +5090,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                 (folder / unit / 'report.zip').write_bytes(report.read_bytes())
                 (folder / unit / 'sbom.zip').write_bytes(sbom.read_bytes())
             clock = max(entry['completed'] for entry in loaded['entries'].values()) + 86400
-            self.assertEqual(produce.verified(ORIGINAL_READER(ROOT)(schedule.baseline_evidence.PATH), folder, clock),
+            self.assertEqual(produce.verified(tree_reader()(schedule.baseline_evidence.PATH), folder, clock),
                              f"{len(loaded['entries'])} entries proven from their artifacts")
         # nothing else in the folder: no fixture of a unit that has no entry, no loose file at the top (but the two of go1-26), no extra file in a unit
         found = sorted(str(path.relative_to(REAL_DIR)) for path in REAL_DIR.rglob('*'))
@@ -5085,7 +5102,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         """Each real entry is the baseline of its unit: the officials are simulated with an index that is exactly the packages of the entry, so the
         decision is NO_CHANGE; the unit that needed a NO_BASELINE pair needs none now, and its standing expiry pair is not reported as cleared."""
         loaded = self.entries()
-        local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
+        local = (tree_reader(), schedule.facts._lister(ROOT))
         for unit in EVIDENCE_UNITS:
             entry = loaded['entries'][unit]
             with self.subTest(unit):
@@ -5114,7 +5131,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         """The finding of the real evaluation: the build commit of go1-25, java21 and python3-14 (6796b6ee) predates pipeline/reevaluation.json, so the
         basis at the baseline was a red FACTS_NOT_READ (POLICY_ABSENT) for each of them."""
         loaded = self.entries()
-        local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
+        local = (tree_reader(), schedule.facts._lister(ROOT))
         for unit in ('go1-25', 'java21', 'python3-14'):
             entry = loaded['entries'][unit]
             self.assertEqual(entry['build_sha'], '6796b6ee7f373d0e6849f70e2e84d09f8bc2ae15')
@@ -5139,7 +5156,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         unit = 'python3-13'
         entry = self.entries()['entries'][unit]
         now = entry['completed'] + 3600
-        local = ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)
+        local = tree_reader(), schedule.facts._lister(ROOT)
         for attempt, expected in ((1, 'NO_CHANGE'), (2, 'NECESSITY_BASELINE_NOT_READ')):
             sim = Sim()
             build = sim.records[45295882505]['stages'][0]
@@ -5167,7 +5184,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         sim.add_run(run, unit, entry['build_sha'], record, conclusion='success', created=now - 2 * 86400)
         sim.artifacts[build['run_id']] = [] if missing else [{'name': f"sbom-and-build-inputs-{build['attempt']}", 'id': 123,
                                                             'expired': True, 'digest': digest or 'sha256:' + entry['sbom']['sha256']}]
-        local = ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)
+        local = tree_reader(), schedule.facts._lister(ROOT)
         ev = evaluation(sim, (unit,), local=local, source=self.index_source(entry, now), now=now)
         ev.catalog = list(CATALOG)
         ev._origins({}, [])
@@ -5199,7 +5216,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         """The real tree, the real table (or the real table without some pairs) and the real entry of ``unit`` on the day ``days`` after its read."""
         loaded = self.entries()
         entry = loaded['entries'][unit]
-        base = ORIGINAL_READER(ROOT)
+        base = tree_reader()
 
         def read(path):
             data = base(path)
@@ -5250,7 +5267,7 @@ class RepositoryBaselineTests(unittest.TestCase):
     def test_an_expired_unit_does_not_turn_the_cron_red_for_a_unit_that_needs_a_cycle(self):
         entry = self.entries()['entries']['nodejs24']
         now = entry['completed'] + 81 * 86400 + 3600
-        record = evaluation(Sim(), ('nodejs24', 'python3-13'), local=(ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)),
+        record = evaluation(Sim(), ('nodejs24', 'python3-13'), local=(tree_reader(), schedule.facts._lister(ROOT)),
                             source=Source(newer={'xz': '5.8.5-r0'}, built=now - 3600), now=now).run()
         rows = {row['unit']: row for row in record['units']}
         self.assertEqual((rows['nodejs24']['decision'], rows['nodejs24']['code']), ('HOLD', 'BASELINE_EXPIRED'))
@@ -5262,7 +5279,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         entry = self.entries()['entries'][unit]
         now = entry['completed'] + days * 86400 + 3600
         out, err = io.StringIO(), io.StringIO()
-        local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
+        local = (tree_reader(), schedule.facts._lister(ROOT))
         sim = Sim().only()
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 unittest.mock.patch.object(schedule.facts, '_reader', lambda root: local[0]):
@@ -5300,7 +5317,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         entry = self.entries()['entries'][unit]
         now = entry['completed'] + days * 86400 + 3600
         out, err = io.StringIO(), io.StringIO()
-        local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
+        local = (tree_reader(), schedule.facts._lister(ROOT))
         sim = Sim()
         previous = {row['id'] for row in sim.cycle}
         if prepare is not None:
@@ -5501,7 +5518,7 @@ class ScheduledSelectionTests(unittest.TestCase):
         protected = case.entries()
         entry = protected['entries']['nodejs24']
         now = entry['completed'] + 3600
-        record = evaluate(Sim().only(), ('nodejs24',), local=(ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)),
+        record = evaluate(Sim().only(), ('nodejs24',), local=(tree_reader(), schedule.facts._lister(ROOT)),
                           source=case.index_source(entry, now), now=now)
         row = record['units'][0]
         schedule._bound_inventory(row, record['baselines'], protected, now)

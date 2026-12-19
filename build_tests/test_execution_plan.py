@@ -50,7 +50,11 @@ def origin(sha=SHA):
 
 
 def policy():
-    return json.loads((ROOT / 'policies/promotion/DEV.json').read_text())
+    # The planner tests run on the whole catalog. A unit with a declared withdrawal (go1-25, F1 of #31) has no entry in the
+    # real policy, so it is put back here, where its entry would be, to keep what these tests say about the planner.
+    document = json.loads((ROOT / 'policies/promotion/DEV.json').read_text())
+    document['units'].insert(1, {'unit': 'go1-25', 'members': ['go1-25', 'go1-25-dev']})
+    return document
 
 
 def observations():

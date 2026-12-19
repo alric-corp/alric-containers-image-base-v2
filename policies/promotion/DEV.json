@@ -5,7 +5,6 @@
   "enabled": true,
   "units": [
     {"unit": "dotnet10", "members": ["dotnet10", "dotnet10-dev"]},
-    {"unit": "go1-25", "members": ["go1-25", "go1-25-dev"]},
     {"unit": "go1-26", "members": ["go1-26", "go1-26-dev"]},
     {"unit": "go1-27", "members": ["go1-27", "go1-27-dev"]},
     {"unit": "java21", "members": ["java21", "java21-dev"]},

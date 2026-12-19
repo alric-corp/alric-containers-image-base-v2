@@ -74,7 +74,7 @@ Os subdiretórios `<membro>.oci/`, `reports/` e `upload-*` que o build cria dent
 | Arquivo | Conteúdo |
 | --- | --- |
 | `producers.json` | Produtores aceitos (repositório e identificadores numéricos) |
-| `promotion/DEV.json` | Política de promoção de DEV: habilitada, as doze unidades com seus membros, `soak_hours` 0 |
+| `promotion/DEV.json` | Política de promoção de DEV: habilitada, as onze unidades do catálogo com seus membros (a `go1-25`, de retirada declarada, está fora), `soak_hours` 0 |
 | `promotion/HOM.json` | Política de HOM: **habilitada** para `dotnet10` (`dotnet10` e `dotnet10-dev`, desde o #450) e `nodejs24` (`nodejs24` e `nodejs24-dev`), `soak_hours` 0 (o HOM não tem piso de soak desde a D51; antes era 6) |
 | `quarantine.json` | Digests de índice em quarentena; a lista está vazia |
 

@@ -201,9 +201,17 @@ def ask(arguments):
     return 0, {'schema_version': version, 'valid': True, 'units': found, 'artifacts': list(arguments[1:])}
 
 
+def dev_policy():
+    # These tests run on the whole catalog. A unit with a declared withdrawal (go1-25, F1 of #31) has no entry in the real
+    # policy, so it is put back here, where its entry would be, to keep what they say about the planner.
+    document = json.loads((ROOT / 'policies/promotion/DEV.json').read_text())
+    document['units'].insert(1, {'unit': 'go1-25', 'members': ['go1-25', 'go1-25-dev']})
+    return document
+
+
 def planned(report):
     """The real plan resolver on the inputs the translation wrote, with the policy of the tree."""
-    policy = json.loads((ROOT / 'policies/promotion/DEV.json').read_text())
+    policy = dev_policy()
     return ep.plan(source_sha=report['source_sha'], window='synthetic-window', config_sha256='d4' * 32, policy=policy,
                    observations=report['observations'], previous=report['previous_state'], ask=ask)
 
@@ -319,7 +327,7 @@ class CounterproofTests(Case):
                 self.refused(translate(capture('native.json', kind, native)), code)
         with self.assertRaises(ep.Refused):       # the control: the resolver itself, given the native document
             ep.plan(source_sha=SOURCE, window='synthetic-window', config_sha256='d4' * 32, observations=native,
-                    policy=json.loads((ROOT / 'policies/promotion/DEV.json').read_text()),
+                    policy=dev_policy(),
                     previous={'schema_version': 1, 'units': []}, ask=ask)
 
     def test_03_a_capture_whose_hash_size_or_version_is_not_the_declared_one_is_refused(self):
@@ -1057,7 +1065,7 @@ class PilotTests(Case):
         report = translate(*facts_of(), observed(), *scanned(), first_cycle(PILOT))
         self.assertEqual(report['summary']['units_with_every_required_field'], [PILOT])
         reader = '7d' * 20                    # the commit of the reader workflow: a role apart from the source
-        policy = json.loads((ROOT / 'policies/promotion/DEV.json').read_text())
+        policy = dev_policy()
         plan = ep.plan(source_sha=SOURCE, window='synthetic-window', config_sha256='d4' * 32, policy=policy,
                        observations=report['observations'], previous=report['previous_state'], ask=ask,
                        reader_workflow_sha=reader)

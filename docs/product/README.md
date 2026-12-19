@@ -78,6 +78,8 @@ para `go1-27`, `nodejs26` e `python3-15`, no [ADR-0004](../adr/0004-catalogo-de-
 | `python3-14` | `python3-14` | `python3-14-dev` |
 | `python3-15` | `python3-15` | `python3-15-dev` |
 
+**`go1-25` tem retirada declarada** (P2.1 da OD-R140, #36/7594327722; fase F1 do plano da #31/7596051000): a linha segue no catálogo, nas receitas e em `infra/catalog/artifacts.json`, mas **não está** em `policies/promotion/DEV.json`, então nada a promove, e a avaliação do relógio a trata como fora do conjunto avaliado, registrando a unidade e o motivo. Nada foi excluído: receitas, rota alternativa, imagens e repositórios ECR ficam até a F3, que é ato do Owner.
+
 Situação no ambiente DEV (detalhes e evidências na seção 7): **oito unidades chegaram a `stable`
 e uma, a `nodejs22`, está bloqueada.** O build da `nodejs22` falhou porque a versão corrigida do
 pacote `nodejs-22` que o scan exige não está publicada no repositório de pacotes (o diagnóstico

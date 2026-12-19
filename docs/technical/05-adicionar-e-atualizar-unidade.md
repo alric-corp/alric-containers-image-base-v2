@@ -154,7 +154,7 @@ pacote instalado (`test_inspect_dev_workflow` duas vezes e
 | --- | --- |
 | `tests/unit/catalog/test_units.py`, `test_units_exhaustive.py` | Nove unidades, 18 artefatos, ordem canônica, os 65 536 subconjuntos |
 | `tests/contracts/test_release_units_contract.py`, `test_catalog_units_matrix.py` | Pertinência canônica e a matriz "cada unidade vai de Release registrada a `PROMOTED`" |
-| `tests/contracts/test_dev_promotion_policy.py` | A política `policies/promotion/DEV.json` cobre todo o catálogo, com `soak_hours` 0 |
+| `tests/contracts/test_dev_promotion_policy.py` | A política `policies/promotion/DEV.json` cobre todo o catálogo, menos a unidade de retirada declarada (`go1-25`), com `soak_hours` 0 |
 | `tests/contracts/test_workflows_any_catalog_unit.py` | O job de build resolve cada unidade e exige `pipeline/frameworks/<membro>.yaml`: acusou a definição ausente |
 | `tests/unit/lifecycle/test_reconcile_receipt_evidence.py`, `test_model.py`, `test_identity.py`, `test_g2_evidence.py` | Contagens e identidades do ciclo de vida sobre o catálogo inteiro |
 | `tests/unit/adapters/test_health_fixtures.py` | As leituras das fixtures de saúde cobrem toda unidade canônica |

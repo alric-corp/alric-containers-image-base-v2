@@ -839,6 +839,10 @@ nova que entra em `policies/promotion/DEV.json` (uma família nova do catálogo)
 python3-13 `ELIGIBLE` por isso). O arquivo continua validado **inteiro** (forma, unidades do catálogo, membros): uma política ilegível ou uma entrada
 malformada de outra unidade segue `POLICY_NOT_READ`.
 
+**Retirada declarada (F1 da #31).** A `go1-25` tem retirada declarada pela P2.1 da OD-R140 (#36/7594327722): o suporte do upstream acabou em 2026-08-19 e a saída foi ratificada pelo Owner. Ela sai de
+`policies/promotion/DEV.json` (nenhuma promoção a elege), e a base da unidade deixa de ter entrada de política. A unidade **não** sai do catálogo, das receitas, da rota alternativa nem de `infra/catalog/artifacts.json`
+(tirá-la desse arquivo faz o plano de IaC destruir os repositórios ECR): isso é a F3, ato do Owner depois da F2.
+
 **As origens aprovadas do gate de rota (#239, D59 §7).** O gate de rota do #216 (`route_select.classify`) lê uma declaração da origem
 do runtime de cada unidade e a confere contra as receitas; sem ela, uma unidade cujas receitas usam pacotes da Factory (uma rota) é
 recusada como "declarada wolfi" (`ROUTE_GATE_REFUSED`). A declaração é `pipeline/route-origins.json` (o formato do `route_select`,

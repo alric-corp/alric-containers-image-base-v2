@@ -57,6 +57,8 @@ POLICY = approval_policy.policy_for(Environment.DEV)
 REVISION = 'c' * 40
 APPROVER = approval_policy.policy_approver(POLICY.policy_id, REVISION)
 FIRST_RUN = 7001
+# The units with a declared withdrawal (P2.1 of OD-R140, #36/7594327722; F1 of #31): in the catalog, out of promotion/DEV.json.
+WITHDRAWN = ('go1-25',)
 
 
 def digest(number):
@@ -180,6 +182,8 @@ class CatalogUnitsMatrixTests(unittest.TestCase):
         # One destination for the whole catalog, one unit after the other, as the DEV chains run.
         destination, promoted = Destination(), {}
         for unit, run, members in cells():
+            if unit.unit_id in WITHDRAWN:
+                continue      # out of the policy: test_a_unit_with_a_declared_withdrawal_is_not_promoted
             with self.subTest(unit=unit.unit_id):
                 code, report = destination.register(run, members)
                 self.assertEqual((code, report['write']['outcome']), (0, 'CREATED'))
@@ -216,7 +220,8 @@ class CatalogUnitsMatrixTests(unittest.TestCase):
                 self.assertEqual(destination.stable(), promoted)
         # The whole catalog, whatever its size: every artifact is at stable, and nothing else is.
         self.assertTrue(promoted)
-        self.assertEqual(list(promoted), list(catalog_artifacts()))
+        self.assertEqual(list(promoted), [name for name in catalog_artifacts()
+                                          if name.removesuffix('-dev') not in WITHDRAWN])
         self.assertEqual(destination.stable(), promoted)
 
     def test_the_catalog_has_nine_units_of_two_members(self):
@@ -230,6 +235,8 @@ class CatalogUnitsMatrixTests(unittest.TestCase):
         # while the unit was in the policy is not promoted once it is out: the plan is blocked as
         # OUTSIDE_POLICY_SCOPE and promote exits 1 with no write.
         for unit, run, members in cells():
+            if unit.unit_id in WITHDRAWN:
+                continue      # not in the real policy to begin with
             with self.subTest(unit=unit.unit_id), tempfile.TemporaryDirectory() as directory:
                 copy = Path(directory) / 'policies'
                 shutil.copytree(POLICIES, copy)
@@ -260,6 +267,25 @@ class CatalogUnitsMatrixTests(unittest.TestCase):
                     self.assertIn('OUTSIDE_POLICY_SCOPE', json.dumps(report['plan']['decisions']))
                     self.assertIsNone(report['execution'])
                     self.assertEqual((destination.stable(), destination.world.writes()), ({}, []))
+
+    def test_a_unit_with_a_declared_withdrawal_is_not_promoted(self):
+        # The real policy has no entry for it: approve-by-policy refuses it by the plan (OUTSIDE_POLICY_SCOPE),
+        # writes nothing, and a promote of its release is declined with no write.
+        cell = [cell for cell in cells() if cell[0].unit_id in WITHDRAWN]
+        self.assertEqual([unit.unit_id for unit, _, _ in cell], list(WITHDRAWN))
+        for unit, run, members in cell:
+            with self.subTest(unit=unit.unit_id):
+                destination = Destination()
+                self.assertEqual(destination.register(run, members)[0], 0)
+                code, report = destination.approve(run)
+                self.assertEqual((code, report['decision'], report['write']), (1, 'REFUSED', None))
+                self.assertIn('the plan blocks the release for OUTSIDE_POLICY_SCOPE',
+                              [item['detail'] for item in report['refusals']])
+                self.assertEqual(destination.approvals(), [])
+                code, report = destination.promote(run)
+                self.assertEqual((code, report['outcome'], report['plan']['status']), (1, 'DECLINED', 'BLOCKED'))
+                self.assertIn('OUTSIDE_POLICY_SCOPE', json.dumps(report['plan']['decisions']))
+                self.assertEqual((destination.stable(), destination.world.writes()), ({}, []))
 
     def test_a_wrong_member_digest_is_not_approved_and_nothing_is_promoted(self):
         # The id of the base comes back (#219 slice 1b-2). The guard of a wrong digest is now the one of
