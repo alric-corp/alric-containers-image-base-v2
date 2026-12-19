@@ -398,7 +398,7 @@ jobs:
       matrix: ${{ fromJSON(needs.route-plan.outputs.matrix) }}
     env:
       # The digests of build-scan-publish-dev.yml: the same melange and apko as the real builds.
-      APKO_IMAGE: cgr.dev/chainguard/apko@sha256:7fcdcd1ca1fb1e4601fac698458d1b0d6cde7d9e7f0e3cca733aee894889f2e6
+      APKO_IMAGE: cgr.dev/chainguard/apko@sha256:1d2d20caf526d0091d66c4c60114be06166b48a0cfa910d4fb8a87e8709ef391
       MELANGE_IMAGE: cgr.dev/chainguard/melange@sha256:15dd85c0e35c099e4142c463d8479da769f319f01ab0f9e6ff427f79d63091f9
       ROUTE_UNIT: ${{ matrix.unit }}
       ROUTE_ARCH: ${{ matrix.arch }}

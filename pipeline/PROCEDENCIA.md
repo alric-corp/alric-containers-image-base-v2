@@ -97,7 +97,7 @@ e os ajustes de caminho); confira pelo `git show` do commit desta entrega.
 
 | Ferramenta | Fixação | Fonte V1 |
 | --- | --- | --- |
-| apko (imagem) | `cgr.dev/chainguard/apko@sha256:7fcdcd1ca1fb1e4601fac698458d1b0d6cde7d9e7f0e3cca733aee894889f2e6` | V1 `validate-apko-images.yml` |
+| apko (imagem) | `cgr.dev/chainguard/apko@sha256:1d2d20caf526d0091d66c4c60114be06166b48a0cfa910d4fb8a87e8709ef391` (v1.5.22) | assinatura da Chainguard conferida por igualdade de identidade (`release.yaml` de `chainguard-images/images` na `main`) e emissor (GitHub Actions), a mesma do pin anterior da V1 (v1.4.6); troca P0 #217 (PURL `PQC-*`) |
 | melange (imagem) | `cgr.dev/chainguard/melange@sha256:15dd85c0e35c099e4142c463d8479da769f319f01ab0f9e6ff427f79d63091f9` | V1 `validate-apko-images.yml` |
 | Trivy | `v0.76.2`, via `aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567` (v0.3.1) | V1 `actions/setup-trivy/action.yml` |
 | boto3 / botocore / urllib3 | `1.43.114` / `1.43.114` / `2.8.0` (pinos `[aws]` do `pyproject.toml`) | publicação pela API assinada do ECR, sem cliente de registry |
