@@ -6579,7 +6579,10 @@ class WithdrawnScopeTests(unittest.TestCase):
 
             def document(self, name, member, artifact_id=None, digest=None):
                 return record
-        return Service(HEAD, int(RUN), 1, 7001, 'ad' * 32, None, None, lambda: now)
+        service = Service(HEAD, int(RUN), 1, 7001, 'ad' * 32, None, None, lambda: now)
+        # the evaluator under test, not the sibling module cycle_runner loads: other test modules replace functions on that shared module
+        service.schedule = schedule
+        return service
 
     def consumers(self, record, now):
         """The three consumers, each as a function of the record: what it returns, or the exception that refuses the decision."""
