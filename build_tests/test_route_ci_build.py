@@ -7,6 +7,7 @@ provenance scripts on a runner (the leg reports of the CI run of the PR).
 
 Standard library only; no network beyond 127.0.0.1, no docker, no AWS.
 """
+import base64
 import contextlib
 from datetime import datetime, timedelta, timezone
 import gzip
@@ -19,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -619,8 +621,8 @@ class StageTests(TreeCase):
             facts = leg.execute()
         self.assertEqual([(s['name'], s['result'], s['class']) for s in facts['stages']], [
             ('route', 'PASS', None), ('pins', 'PASS', None), ('sources', 'FAIL', 'INFRA'), ('provenance', 'SKIPPED', None),
-            ('packages', 'SKIPPED', None), ('images', 'SKIPPED', None), ('parity', 'SKIPPED', None), ('trust', 'SKIPPED', None),
-            ('api', 'SKIPPED', None), ('smoke', 'SKIPPED', None)])
+            ('packages', 'SKIPPED', None), ('images', 'SKIPPED', None), ('absence', 'SKIPPED', None),
+            ('parity', 'SKIPPED', None), ('trust', 'SKIPPED', None), ('api', 'SKIPPED', None), ('smoke', 'SKIPPED', None)])
         self.assertEqual((facts['result'], facts['class'], facts['failed_stage']), ('FAIL', 'INFRA', 'sources'))
         report = json.loads((self.root / 'report/route-ci-go1-26-x86_64.json').read_text())
         self.assertEqual((report['revision'], report['run_id'], report['run_attempt']), ('f' * 40, '7', '1'))
@@ -1681,6 +1683,338 @@ class InUseReadinessTests(TreeCase):
         self.assertEqual(sorted(name for name, passes in callers.items() if passes), ['pipeline/scripts/route_certification.py'])
         calls = re.findall(r'rcb\.route_readiness\(([^\n]*)\)', (ROOT / 'pipeline/scripts/route_certification.py').read_text())
         self.assertEqual(sorted('in_use=True' in call for call in calls), [False, True])
+
+
+DB = 'usr/lib/apk/db/installed'
+WOLFI_URL = 'https://packages.wolfi.dev/os/x86_64/'
+
+
+def apk_db(*packages):
+    """An installed APK database: one ``(name, version, provides)`` per package."""
+    return '\n'.join('\n'.join([f'P:{name}', f'V:{version}'] + ([f'p:{" ".join(provides)}'] if provides else [])) + '\n'
+                     for name, version, provides in packages).encode()
+
+
+def tar_bytes(files, end=True):
+    """A tar of ``files``; without ``end``, as the APK tools write the signature of an index: no end-of-archive blocks."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode='w') as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    raw = buffer.getvalue()
+    return raw if end else raw[:sum(512 + -(-len(data) // 512) * 512 for data in files.values())]
+
+
+def openssl(*args, data=None):
+    return subprocess.run(['openssl', *args], input=data, capture_output=True, check=True).stdout
+
+
+def signed_index(versions, key, name='.SIGN.RSA256.wolfi-signing.rsa.pub', algorithm='sha256'):
+    """An APKINDEX.tar.gz as Wolfi publishes it: a gzip member with the signature, then the signed one with the index."""
+    text = ''.join(f'C:Q1x\nP:{package}\nV:{version}\n\n' for package, version in versions)
+    signed = gzip.compress(tar_bytes({'APKINDEX': text.encode(), 'DESCRIPTION': b'wolfi'}), mtime=0)
+    signature = openssl('dgst', '-' + algorithm, '-sign', str(key), data=signed)
+    return gzip.compress(tar_bytes({name: signature}, end=False), mtime=0) + signed
+
+
+def apk_body(name, version, url):
+    """The lock entry of a package and its body: a control segment and a data segment with the ranges and checksums."""
+    control, data = f'{name}-control'.encode(), f'{name}-data'.encode()
+    package = {'name': name, 'url': url, 'version': version, 'architecture': 'x86_64',
+               'control': {'range': f'bytes=0-{len(control) - 1}',
+                           'checksum': 'sha1-' + base64.b64encode(hashlib.sha1(control).digest()).decode()},
+               'data': {'range': f'bytes={len(control)}-{len(control) + len(data) - 1}',
+                        'checksum': 'sha256-' + base64.b64encode(hashlib.sha256(data).digest()).decode()}}
+    return package, control + data
+
+
+class SupplierTests(TreeCase):
+    """Rule 1 of N24-R1 (#217/7869180705): the route package is the one supplier of what the Wolfi package supplied."""
+    REFERENCE = [('openjdk-21-jre', '21.0.13-r0', ['cmd:java=21', 'cmd:keytool=21', 'openjdk-21-jre-virt']),
+                 ('zlib', '1.3-r0', ['so:libz.so.1=1'])]
+    ROUTE = [('image-base-java-21-jre', '21.0.13-r0', ['cmd:java=21', 'cmd:keytool=21']), ('zlib', '1.3-r0', ['so:libz.so.1=1'])]
+
+    def setUp(self):
+        super().setUp()
+        self.leg = rcb.Leg(self.root, 'java21', 'x86_64', Path('/bin/false'), self.root / 'work', self.root / 'report',
+                           'm', 'a', env={})
+        self.leg.stage_route()
+        self.leg.facts['suppliers'] = {}
+
+    def entry(self, reference=None, route=None, replaced=('openjdk-21-jre',)):
+        current = docker_archive(self.root / 'c.tar', 'localhost/route-ci/java21:current', CONFIG, [DB],
+                                 {DB: apk_db(*(self.REFERENCE if reference is None else reference))})
+        image = docker_archive(self.root / 'r.tar', 'localhost/route-ci/java21:route', CONFIG, [DB],
+                               {DB: apk_db(*(self.ROUTE if route is None else route))})
+        return {'replaced': list(replaced), 'current': {'tar': current}, 'route': {'tar': image}}
+
+    def test_the_route_package_alone_supplies_the_names_the_wolfi_package_supplied(self):
+        self.assertEqual(self.leg.suppliers('java21', self.entry()), [])
+        self.assertEqual(self.leg.facts['suppliers']['java21']['openjdk-21-jre'],
+                         ['cmd:java', 'cmd:keytool', 'openjdk-21-jre', 'openjdk-21-jre-virt'])
+
+    def test_a_second_supplier_of_a_name_is_a_problem_even_when_it_is_transitive(self):
+        route = self.ROUTE + [('java-common', '1-r0', ['cmd:java=1'])]
+        problems = self.leg.suppliers('java21', self.entry(route=route))
+        self.assertEqual(len(problems), 1)
+        self.assertIn('java-common also supplies', problems[0])
+        self.assertIn('cmd:java', problems[0])
+        # a package that supplies only another name is no supplier
+        self.assertEqual(self.leg.suppliers('java21', self.entry(route=self.ROUTE + [('java-common', '1-r0', ['cmd:other=1'])])), [])
+
+    def test_the_wolfi_package_itself_or_a_virtual_it_supplied_in_the_route_image_is_a_problem(self):
+        self.assertIn('openjdk-21-jre also supplies',
+                      self.leg.suppliers('java21', self.entry(route=self.ROUTE + [('openjdk-21-jre', '1-r0', [])]))[0])
+        self.assertIn('other also supplies',
+                      self.leg.suppliers('java21', self.entry(route=self.ROUTE + [('other', '1-r0', ['openjdk-21-jre-virt'])]))[0])
+
+    def test_a_reference_without_the_wolfi_package_or_an_image_without_a_database_is_contract(self):
+        self.assertIn('has no openjdk-21-jre', self.leg.suppliers('java21', self.entry(reference=[('zlib', '1-r0', [])]))[0])
+        entry = self.entry()
+        entry['route']['tar'] = docker_archive(self.root / 'n.tar', 'localhost/route-ci/java21:route', CONFIG, ['etc/x'])
+        self.assertFailure(rcb.CONTRACT, 'no installed APK database', self.leg.suppliers, 'java21', entry)
+
+    def test_the_stage_stops_on_a_second_supplier_before_any_download(self):
+        self.leg.images = {'java21': self.entry(route=self.ROUTE + [('java-common', '1-r0', ['cmd:java=1'])])}
+        self.leg.facts['absence'] = {}
+        with mock.patch.object(rcb.Leg, 'download') as download:
+            self.assertFailure(rcb.CONTRACT, 'java-common also supplies', self.leg.stage_absence)
+        download.assert_not_called()
+
+
+class AbsenceTests(TreeCase):
+    """Rule 2 of N24-R1: the image of the route composes again from the authentic index and the bodies of its own lock
+    alone, with the same packages and the same files but ``etc/apk/repositories``. apko, openssl and the network are the
+    one thing replaced here: the index is really signed and verified, the mirror and the second configuration are real."""
+    UNIT, ROUTE_PACKAGE, WOLFI_PACKAGE = 'java21', 'image-base-java-21-jre', 'openjdk-21-jre'
+    TREE = {'usr/bin/java': b'java', 'etc/x': b'x'}
+
+    def setUp(self):
+        super().setUp()
+        self.keys = self.root / 'keys'
+        self.keys.mkdir()
+        self.key, self.other = self.keys / 'wolfi.pem', self.keys / 'other.pem'
+        for key in (self.key, self.other):
+            openssl('genrsa', '-out', str(key), '2048')
+        public = openssl('rsa', '-in', str(self.key), '-pubout')
+        (self.root / 'pipeline/melange/keys').mkdir(parents=True)
+        (self.root / 'pipeline/melange/keys/wolfi-signing.rsa.pub').write_bytes(public)
+        write(self.root, {
+            'pipeline/melange/keys/wolfi-signing-key.json': json.dumps({'expected_sha256': hashlib.sha256(public).hexdigest()}),
+            'pipeline/distroless/image-base.yaml': 'contents:\n  repositories:\n    - https://packages.wolfi.dev/os\n'
+                                                   '  keyring:\n    - melange/keys/wolfi-signing.rsa.pub\n  packages:\n    - tzdata\n',
+            'work/configs/java21.yaml': 'include: distroless/java.yaml\ncontents:\n  packages:\n    - image-base-java-21-jre\n',
+            'pipeline/release/nodejs22/PINS': f'version 1.26.11\ntarball node.tar.xz {GO_AMD}\n'})
+        self.leg = rcb.Leg(self.root, self.UNIT, 'x86_64', Path('/bin/false'), self.root / 'work', self.root / 'report', 'm', 'a',
+                           env=dict(ENV))
+        self.leg.stage_route()
+        self.served, self.calls, self.second_change, self.second_extra = {}, [], {}, []
+        self.versions = [('zlib', '1.3-r0'), ('ca-certificates-bundle', '20240705-r0'), (self.WOLFI_PACKAGE, '21.0.13-r0')]
+        self.packages, self.mirror_extra = [], {}
+        for name, version in self.versions[:2]:
+            package, raw = apk_body(name, version, f'{WOLFI_URL}{name}-{version}.apk')
+            self.packages.append(package)
+            self.served[package['url']] = raw
+        package, _ = apk_body(self.ROUTE_PACKAGE, '21.0.13-r0', f'melange/packages/x86_64/{self.ROUTE_PACKAGE}-21.0.13-r0.apk')
+        self.packages.append(package)
+        self.tree = dict(self.TREE, **{DB: apk_db((self.ROUTE_PACKAGE, '21.0.13-r0', ['cmd:java=21']), ('zlib', '1.3-r0', [])),
+                                       'etc/apk/repositories': b'https://packages.wolfi.dev/os\nmelange/packages\n'})
+
+    def serve_index(self, key=None, versions=None, **kwargs):
+        self.served[rcb.WOLFI_INDEX.format(arch='x86_64')] = signed_index(self.versions if versions is None else versions,
+                                                                          key or self.key, **kwargs)
+
+    def download(self, url, expected, target):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(self.served[url])
+        return len(self.served[url])
+
+    def image(self, member, variant, config, cwd=None):
+        """What apko would write for the second composition: the lock and the image, with the mirror the configuration names."""
+        self.calls.append((member, variant, config, cwd))
+        repository = re.search(r'^\s+- (/\S+)$', (cwd / 'distroless/image-base.yaml').read_text(), re.MULTILINE).group(1)
+        base = self.root / 'work' / 'images' / f'{member}.{variant}'
+        base.mkdir(parents=True, exist_ok=True)
+        lock = base / 'apko.lock.json'
+        packages = [dict(package, url=package['url'].replace(WOLFI_URL, repository + '/x86_64/')) for package in self.packages]
+        lock.write_text(json.dumps({'contents': {'packages': packages + self.second_extra}}), encoding='utf-8')
+        files = {**self.tree, 'etc/apk/repositories': f'{repository}\nmelange/packages\n'.encode(), **self.second_change}
+        tar = docker_archive(base / 'image.tar', f'localhost/route-ci/{member}:{variant}', CONFIG, list(files), files)
+        return {'tar': tar, 'lock': lock, 'lock_sha256': 'x', 'packages': {}, 'tag': 't'}
+
+    def run_stage(self, image=None, replaced=None, reference=None):
+        member = self.UNIT
+        route = docker_archive(self.root / 'route.tar', f'localhost/route-ci/{member}:route', CONFIG, list(self.tree), self.tree)
+        current = docker_archive(self.root / 'current.tar', f'localhost/route-ci/{member}:current', CONFIG, [DB], {
+            DB: apk_db(*(reference or [(self.WOLFI_PACKAGE, '21.0.13-r0', ['cmd:java=21']), ('zlib', '1.3-r0', [])]))})
+        lock = self.root / 'work/first.lock.json'
+        lock.write_text(json.dumps({'contents': {'packages': self.packages}}), encoding='utf-8')
+        self.leg.images = {member: {'replaced': [self.WOLFI_PACKAGE] if replaced is None else replaced,
+                                    'current': {'tar': current}, 'route': {'tar': route, 'lock': lock}}}
+        with mock.patch.object(rcb.Leg, 'download', side_effect=self.download), \
+                mock.patch.object(rcb.Leg, 'image', side_effect=image or self.image):
+            return self.leg.stage_absence()
+
+    def mirror(self):
+        return self.root / 'work/absence' / self.UNIT / 'repo/x86_64'
+
+    def test_a_route_that_composes_again_from_the_index_and_its_locked_bodies_alone_passes(self):
+        self.serve_index()
+        self.assertIn('composes again', self.run_stage())
+        self.assertEqual(sorted(path.name for path in self.mirror().iterdir()),
+                         ['APKINDEX.tar.gz', 'ca-certificates-bundle-20240705-r0.apk', 'zlib-1.3-r0.apk'])
+        facts = self.leg.facts['absence'][self.UNIT]
+        self.assertEqual((facts['bodies'], facts['packages'], facts['difference']), (2, 3, ['etc/apk/repositories']))
+        # the second configuration names the mirror and no public host; the melange folder of the job is reached through a link
+        (member, variant, config, cwd), = self.calls
+        self.assertEqual((member, variant), (self.UNIT, 'absence'))
+        text = (cwd / 'distroless/image-base.yaml').read_text()
+        self.assertNotIn('wolfi.dev', text)
+        self.assertIn(str(self.mirror().parent.resolve()), text)
+        self.assertEqual((cwd / 'melange').resolve(), (self.root / 'pipeline/melange').resolve())
+        self.assertEqual(config, self.root / 'work/configs/java21.yaml')
+
+    def test_the_index_is_verified_with_the_pinned_key_and_the_algorithm_of_its_signature(self):
+        self.serve_index(algorithm='sha1', name='.SIGN.RSA.wolfi-signing.rsa.pub')
+        self.assertIn('composes again', self.run_stage())
+
+    def test_an_index_signed_by_another_key_or_name_or_an_unpinned_key_is_contract(self):
+        self.serve_index(key=self.other)
+        self.assertFailure(rcb.CONTRACT, 'absence-index-verify', self.run_stage)
+        self.serve_index(name='.SIGN.RSA256.other.rsa.pub')
+        self.assertFailure(rcb.CONTRACT, 'not by the pinned Wolfi key', self.run_stage)
+        self.serve_index()
+        write(self.root, {'pipeline/melange/keys/wolfi-signing-key.json': json.dumps({'expected_sha256': '0' * 64})})
+        self.assertFailure(rcb.CONTRACT, 'is not the key', self.run_stage)
+        self.assertEqual(self.calls, [])
+
+    def test_an_index_that_is_not_an_index_is_contract(self):
+        self.served[rcb.WOLFI_INDEX.format(arch='x86_64')] = b'<html>not found</html>'
+        self.assertFailure(rcb.CONTRACT, 'the index cannot be read', self.run_stage)
+
+    def test_the_lock_with_the_public_package_of_the_family_is_contract(self):
+        self.serve_index()
+        package, raw = apk_body(self.WOLFI_PACKAGE, '21.0.13-r0', f'{WOLFI_URL}{self.WOLFI_PACKAGE}-21.0.13-r0.apk')
+        self.packages.append(package)
+        self.served[package['url']] = raw
+        self.assertFailure(rcb.CONTRACT, f"holds ['{self.WOLFI_PACKAGE}']", self.run_stage)
+        self.assertEqual(self.calls, [])
+
+    def test_a_body_that_is_not_the_one_the_lock_names_is_contract(self):
+        self.serve_index()
+        self.served[self.packages[0]['url']] = b'changed-control' + b'zlib-data'
+        self.assertFailure(rcb.CONTRACT, 'segment of the body is not the one the lock names', self.run_stage)
+
+    def test_a_mirror_with_a_file_beyond_the_locked_bodies_is_contract(self):
+        self.serve_index()
+        self.mirror().mkdir(parents=True)
+        (self.mirror() / 'openjdk-21-jre-21.0.13-r0.apk').write_bytes(b'the public body')
+        self.assertFailure(rcb.CONTRACT, 'beyond the locked bodies', self.run_stage)
+        self.assertEqual(self.calls, [])
+
+    def test_an_index_of_the_mirror_changed_during_the_composition_is_contract(self):
+        self.serve_index()
+
+        def altered(*args, **kwargs):
+            result = self.image(*args, **kwargs)
+            (self.mirror() / 'APKINDEX.tar.gz').write_bytes(b'rewritten')
+            return result
+        self.assertFailure(rcb.CONTRACT, 'not the authentic one', self.run_stage, altered)
+
+    def test_a_body_apko_asks_for_that_the_mirror_lacks_is_contract_and_a_moved_index_is_infra(self):
+        self.serve_index()
+        missing = rcb.Failure(rcb.CONTRACT, 'apko-build: exit 1: open zlib-1.4-r0.apk: no such file or directory')
+        self.assertFailure(rcb.CONTRACT, 'no such file', self.run_stage, mock.Mock(side_effect=missing))
+        self.serve_index(versions=[('zlib', '1.4-r0')] + self.versions[1:])  # the index moved on since the first lock
+        self.assertFailure(rcb.INFRA, 'moved on since the first lock', self.run_stage, mock.Mock(side_effect=missing))
+        self.serve_index()
+        network = rcb.Failure(rcb.INFRA, 'apko-lock: no such host')
+        self.assertFailure(rcb.INFRA, 'no such host', self.run_stage, mock.Mock(side_effect=network))
+
+    def test_a_second_lock_with_other_packages_is_contract(self):
+        self.serve_index()
+        extra, _ = apk_body('public-nodejs', '1-r0', f'{WOLFI_URL}public-nodejs-1-r0.apk')
+        self.second_extra = [extra]
+        self.assertFailure(rcb.CONTRACT, 'the second lock differs from the first', self.run_stage)
+        self.second_extra = []
+        self.packages[0] = dict(self.packages[0], data={'range': 'bytes=0-1', 'checksum': 'sha256-other'})
+        self.serve_index()
+        self.assertFailure(rcb.CONTRACT, 'body is not the one the lock names', self.run_stage)
+
+    def test_the_url_of_the_lock_is_the_one_field_that_may_differ(self):
+        self.serve_index()
+        self.run_stage()
+        first = json.loads((self.root / 'work/first.lock.json').read_text())['contents']['packages']
+        second = json.loads((self.root / 'work/images' / f'{self.UNIT}.absence' / 'apko.lock.json').read_text())['contents']['packages']
+        self.assertNotEqual([p['url'] for p in first], [p['url'] for p in second])
+
+    def test_an_image_that_differs_in_any_file_but_the_repositories_is_contract(self):
+        self.serve_index()
+        for label, change in (('a file', {'usr/bin/java': b'other'}), ('a new file', {'usr/bin/other': b'x'}),
+                              ('the installed database', {DB: apk_db(('zlib', '1.3-r1', []))})):
+            self.second_change = change
+            with self.subTest(label):
+                self.assertFailure(rcb.CONTRACT, 'composed from the mirror differs in', self.run_stage)
+        self.second_change = {}
+        self.run_stage()
+
+    def test_an_image_that_did_not_use_the_mirror_is_contract(self):
+        self.serve_index()
+
+        def public(*args, **kwargs):
+            result = self.image(*args, **kwargs)
+            files = dict(self.tree)
+            docker_archive(result['tar'], 'localhost/route-ci/x:absence', CONFIG, list(files), files)
+            return result
+        self.assertFailure(rcb.CONTRACT, 'it did not use the mirror', self.run_stage, public)
+        self.second_change = {'etc/apk/repositories': b'https://packages.wolfi.dev/os\nmelange/packages\nlocal\n'}
+        self.assertFailure(rcb.CONTRACT, 'does not name the mirror alone', self.run_stage)
+
+    def test_the_includes_must_name_the_wolfi_repository_and_nothing_else_may(self):
+        self.serve_index()
+        write(self.root, {'pipeline/distroless/image-base.yaml': 'contents:\n  packages:\n    - tzdata\n'})
+        self.assertFailure(rcb.CONTRACT, 'do not name the Wolfi repository', self.run_stage)
+        write(self.root, {'pipeline/distroless/image-base.yaml': 'contents:\n  repositories:\n    - https://packages.wolfi.dev/os\n'
+                                                                 '    - https://packages.wolfi.dev/other\n'})
+        self.assertFailure(rcb.CONTRACT, 'names a Wolfi host', self.run_stage)
+
+    def test_a_member_that_replaced_no_package_has_nothing_to_prove(self):
+        self.serve_index()
+        self.assertIn('0 member(s)', self.run_stage(replaced=[]))
+        self.assertEqual(self.calls, [])
+
+    def test_the_mirror_and_the_stage_leave_the_stage_list_and_the_readiness_schema_as_they_are(self):
+        self.assertEqual(rcb.STAGES[rcb.STAGES.index('images') + 1], 'absence')
+        self.assertEqual([name for name, _ in rcb.GROUPS], ['build', 'provenance', 'compatibility'])
+        stages = [{'name': name, 'result': 'PASS'} for name in rcb.STAGES]
+        self.assertEqual(rcb.readiness({'stages': stages, 'result': 'PASS', 'class': None}, {}, {})['build'], 'PASS')
+        failed = [dict(stage, result='FAIL') if stage['name'] == 'absence' else stage for stage in stages]
+        self.assertEqual(rcb.readiness({'stages': failed, 'result': 'FAIL', 'class': 'CONTRACT'}, {}, {})['build'], 'FAIL')
+
+
+class InUseAbsenceTests(AbsenceTests):
+    """The same two rules for a unit in use (``nodejs22``): the route image is the framework as it is, and the reference is
+    the image of the Wolfi packages."""
+    UNIT, ROUTE_PACKAGE, WOLFI_PACKAGE = 'nodejs22', 'image-base-nodejs-22', 'nodejs-22'
+
+    def setUp(self):
+        super().setUp()
+        self.leg.stage_route()
+        self.assertTrue(self.leg.in_use)
+
+    def test_a_route_that_composes_again_from_the_index_and_its_locked_bodies_alone_passes(self):
+        self.serve_index()
+        self.run_stage()
+        (member, variant, config, cwd), = self.calls
+        self.assertEqual(config, self.root / 'pipeline/frameworks/nodejs22.yaml')
+
+    def test_the_second_supplier_of_a_name_in_the_image_in_use_is_contract(self):
+        self.serve_index()
+        self.tree[DB] = apk_db((self.ROUTE_PACKAGE, '1-r0', ['cmd:node=22']), ('zlib', '1.3-r0', []), ('node-shim', '1-r0', ['cmd:node=1']))
+        self.assertFailure(rcb.CONTRACT, 'node-shim also supplies',
+                           self.run_stage, None, None, [(self.WOLFI_PACKAGE, '1-r0', ['cmd:node=22']), ('zlib', '1.3-r0', [])])
 
 
 if __name__ == '__main__':
