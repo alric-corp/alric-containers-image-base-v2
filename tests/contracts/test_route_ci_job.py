@@ -233,7 +233,7 @@ class RouteJobMutantTests(unittest.TestCase):
     def test_another_melange_apko_or_qemu_than_the_build_workflow_is_rejected(self):
         self.assertRejects(self.mutate('MELANGE_IMAGE: cgr.dev/chainguard/melange@sha256:15dd',
                                        'MELANGE_IMAGE: cgr.dev/chainguard/melange@sha256:25dd'), 'MELANGE_IMAGE')
-        self.assertRejects(self.mutate('APKO_IMAGE: cgr.dev/chainguard/apko@sha256:7fcd', 'APKO_IMAGE: cgr.dev/chainguard/apko@sha256:8fcd'),
+        self.assertRejects(self.mutate('APKO_IMAGE: cgr.dev/chainguard/apko@sha256:1d2d', 'APKO_IMAGE: cgr.dev/chainguard/apko@sha256:2d2d'),
                            'APKO_IMAGE')
         self.assertRejects(TEXT, 'MELANGE_IMAGE', BUILD.replace('melange@sha256:15dd', 'melange@sha256:35dd'))
         self.assertRejects(self.mutate('          platforms: arm64\n', '          platforms: all\n'), 'QEMU')
