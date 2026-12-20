@@ -290,14 +290,14 @@ class TwoUnitChainThroughTheCommandLineTests(unittest.TestCase):
 
     def test_an_old_one_unit_release_and_a_two_unit_release_are_planned_by_the_same_reader(self):
         chain = self.approved()
-        old = members_of('go1-25', first=21)
+        old = members_of('java21', first=21)
         self.assertEqual(chain.register(RUN - 1, old)[0], 0)
         self.assertEqual(chain.approve(RUN - 1)[1]['decision'], 'APPROVED')
         self.assertEqual(json.loads(chain.stored(RUN - 1))['schema_version'], 1)
         self.assertEqual(json.loads(chain.stored(RUN))['schema_version'], 2)
         code, report = chain.plan(RUN - 1)
         self.assertEqual((code, report['plan']['status']), (0, 'EXECUTABLE'), report['plan'])
-        self.assertEqual([item['unit'] for item in report['plan']['units']], ['go1-25'])
+        self.assertEqual([item['unit'] for item in report['plan']['units']], ['java21'])
         code, report = chain.plan(RUN)
         self.assertEqual((code, report['plan']['status']), (0, 'EXECUTABLE'), report['plan'])
         self.assertEqual([item['unit'] for item in report['plan']['units']], ['go1-26', 'python3-14'])

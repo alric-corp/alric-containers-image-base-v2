@@ -13,6 +13,7 @@ import os
 import re
 import tempfile
 import unittest
+import unittest.mock
 
 from tools.cycle_classifier import classify as c
 
@@ -1293,6 +1294,101 @@ class HostedFixtures(unittest.TestCase):
                 self.assertIsNone(re.search(r'(?<![0-9a-f])[0-9]{12}(?![0-9a-f])', text))
                 self.assertNotIn('arn:aws', text)
                 self.assertNotIn('amazonaws', text)
+
+
+class WithdrawnScope(unittest.TestCase):
+    """F1 of #31 (admitted at #31/7683127876): the units with a declared state out of scope are out of the rows of an evaluation, the record names them
+    under ``scope``, and NO_CHANGE is NOTHING_TO_DO only when that scope is of this module's version and table."""
+
+    CATALOG = sorted(c.CATALOG_RUNTIMES)
+    LEFT_OUT = sorted(unit for unit, (state, _) in c.DECLARED_STATES.items() if state in c.OUT_OF_SCOPE_STATES)
+    KEPT = sorted(c.CATALOG_RUNTIMES - set(LEFT_OUT))
+
+    @staticmethod
+    def scope(**changes):
+        scope = {'version': c.SCOPE_VERSION,
+                 'declared': [{'unit': unit, 'state': state, 'reference': reference, 'reason': 'declared'}
+                              for unit, (state, reference) in sorted(c.DECLARED_STATES.items())]}
+        scope.update(changes)
+        return scope
+
+    def classify(self, names=None, verdict='NO_CHANGE', state='NO_CHANGE', **document):
+        rows = [{'unit': name, 'decision': state, 'code': state, 'data': {}} for name in (self.KEPT if names is None else names)]
+        return c.classify(decision(verdict, units=rows, **document))
+
+    def refused(self, result, reason):
+        self.assertEqual((result['class'], result['healthy'], result['reasons']), (c.INCONCLUSIVE, False, [[None, reason]]))
+
+    def test_the_table_is_the_one_of_the_withdrawal_of_go1_25_and_the_version_is_one(self):
+        self.assertEqual((c.SCOPE_VERSION, c.OUT_OF_SCOPE_STATES, c.DECLARED_STATES),
+                         (1, ('WITHDRAWN',), {'go1-25': ('WITHDRAWN', '#36/7594327722')}))
+        self.assertLessEqual(set(c.DECLARED_STATES), c.CATALOG_RUNTIMES)
+
+    def test_the_rule_reads_the_table_and_a_next_unit_is_one_more_row_not_a_new_case(self):
+        # a unit with a declared state out of scope is left out whatever its name, and one with another state stays a row of the evaluation
+        table = dict(c.DECLARED_STATES, nodejs22=('WITHDRAWN', '#36/1'))
+        with unittest.mock.patch.object(c, 'DECLARED_STATES', table):
+            scope = self.scope()
+            self.assertEqual(c.classify(decision(units=[{'unit': n, 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'data': {}}
+                                                       for n in self.KEPT if n != 'nodejs22'], scope=scope))['class'], c.NOTHING_TO_DO)
+        other = dict(c.DECLARED_STATES, nodejs22=('OBSERVED', '#36/1'))
+        with unittest.mock.patch.object(c, 'DECLARED_STATES', other):
+            scope = self.scope()
+            part = c.classify(decision(units=[{'unit': n, 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'data': {}}
+                                              for n in self.KEPT if n != 'nodejs22'], scope=scope))
+            self.assertEqual((part['class'], part['reasons']), (c.INCONCLUSIVE, [[None, 'NO_CHANGE_FOR_PART_OF_THE_CATALOG']]))
+
+    def test_a_declared_unit_out_of_scope_is_out_of_the_rows_and_the_trail_keeps_it(self):
+        result = self.classify(scope=self.scope())
+        self.assertEqual((result['class'], result['healthy']), (c.NOTHING_TO_DO, False))
+        self.assertEqual(result['documents'][0]['left_out'], self.LEFT_OUT)
+
+    def test_the_whole_catalog_with_no_scope_stays_nothing_to_do_with_nothing_left_out(self):
+        result = self.classify(self.CATALOG)
+        self.assertEqual(result['class'], c.NOTHING_TO_DO)
+        self.assertEqual(result['documents'][0]['left_out'], [])
+
+    def test_without_a_scope_a_unit_left_out_is_still_a_part_of_the_catalog(self):
+        self.refused(self.classify(), 'NO_CHANGE_FOR_PART_OF_THE_CATALOG')
+
+    def test_a_unit_left_out_that_the_scope_does_not_declare_is_a_part_of_the_catalog(self):
+        self.refused(self.classify(self.KEPT[:-1], scope=self.scope()), 'NO_CHANGE_FOR_PART_OF_THE_CATALOG')
+
+    def test_a_scope_of_another_version_is_never_nothing_to_do(self):
+        for version in (0, 2, c.SCOPE_VERSION + 1, '1', True, 1.0, None):
+            with self.subTest(version=version):
+                self.refused(self.classify(scope=self.scope(version=version)), 'NO_CHANGE_SCOPE_VERSION_DIFFERS')
+        for scope in ({}, [], 'scope', 1):
+            with self.subTest(scope=scope):
+                self.refused(self.classify(scope=scope), 'NO_CHANGE_SCOPE_VERSION_DIFFERS')
+
+    def test_a_scope_with_another_table_is_never_nothing_to_do(self):
+        row = {'unit': 'go1-25', 'state': 'WITHDRAWN', 'reference': '#36/7594327722', 'reason': 'declared'}
+        for label, declared in (('empty', []), ('other unit', [{**row, 'unit': 'nodejs22'}]), ('other reference', [{**row, 'reference': '#36/1'}]),
+                                 ('other state', [{**row, 'state': 'OBSERVED'}]),
+                                 ('one more', [row, {**row, 'unit': 'nodejs22'}]), ('twice', [row, row]), ('no reason', [{**row, 'reason': ''}]),
+                                 ('reason not text', [{**row, 'reason': None}]), ('extra key', [{**row, 'note': 'x'}]),
+                                 ('no reason key', [{'unit': 'go1-25', 'state': 'WITHDRAWN', 'reference': '#36/7594327722'}]), ('no state key', [{'unit': 'go1-25', 'reference': '#36/7594327722', 'reason': 'declared'}]), ('not a list', 'go1-25'),
+                                 ('not rows', ['go1-25']), ('missing', None)):
+            with self.subTest(label):
+                self.refused(self.classify(scope=self.scope(declared=declared)), 'NO_CHANGE_SCOPE_DISAGREES')
+
+    def test_a_scope_that_declares_a_unit_the_rows_also_decide_is_never_nothing_to_do(self):
+        self.refused(self.classify(self.CATALOG, scope=self.scope()), 'NO_CHANGE_SCOPE_DISAGREES_WITH_ROWS')
+
+    def test_a_unit_without_a_declared_state_keeps_every_block(self):
+        # the scope does not turn a HOLD, a DEFERRED or a structural block of a unit that stays in the rows into NO_CHANGE
+        for state, verdict in (('DEFERRED', 'DEFERRED'), ('HOLD', 'HOLD'), ('NO_CHANGE', 'STRUCTURAL_ONLY')):
+            with self.subTest(state=state, verdict=verdict):
+                rows = [{'unit': name, 'decision': state if name == 'nodejs22' else 'NO_CHANGE', 'code': 'NO_BASELINE' if state == 'HOLD' else state,
+                         'data': {}} for name in self.KEPT]
+                result = c.classify(decision(verdict, units=rows, scope=self.scope()))
+                self.assertNotEqual(result['class'], c.NOTHING_TO_DO)
+                self.assertFalse(result['healthy'])
+
+    def test_a_scope_does_not_hide_a_write_or_a_dispatch(self):
+        result = self.classify(scope=self.scope(), writes={'performed': False, 'dispatches': 1})
+        self.assertEqual(result['class'], c.OPERATIONAL_FAILURE)
 
 
 class Command(unittest.TestCase):

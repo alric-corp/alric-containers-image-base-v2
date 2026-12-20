@@ -392,7 +392,7 @@ Fontes lidas: a página oficial de lançamentos do Go, a agenda oficial do Node.
 - **O SHA-256 identifica o que foi lido, mas os bytes não estão aqui (§8).** O pacote de evidências da coleta os guarda à parte. Nenhum teste refaz a leitura.
 - **`review_by`.** Dono `Owner` e prazo 2027-01-06 (30 dias após a leitura) são o valor inicial desta fatia, não uma decisão de cadência. O prazo de uma exceção de CVE não é este prazo (§7).
 - **Sem idade máxima de evidência (§8).** A atualização é governada pelo `review_by`.
-- **O arquivo não carrega exceção, VEX nem escolha de rota.** A DEC-23 vive em `policies/scan-exceptions/` (D23) e a saída de `go1-25` e `nodejs22` é da D32. Nada aqui retira runtime nem muda a política de vulnerabilidades.
+- **O arquivo não carrega exceção, VEX nem escolha de rota.** A DEC-23 vive em `policies/scan-exceptions/` (D23) e a saída de `go1-25` e `nodejs22` é da D32. A `go1-25` tem retirada declarada pela P2.1 da OD-R140 (#36/7594327722; F1 da #31): ela vive em `policies/promotion/DEV.json` (a unidade fora da política) e no avaliador do relógio, não neste arquivo, e `ENCERRADA_PELO_UPSTREAM` continua sendo só a leitura do upstream. Nada aqui retira runtime nem muda a política de vulnerabilidades.
 
 ### 12.4 Testes da fatia 2
 

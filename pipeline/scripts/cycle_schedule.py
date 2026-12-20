@@ -126,7 +126,9 @@ verdict has five values:
   (``structural_cleared``, a ``::notice::``), never an error; the pairs of units this run did not evaluate
   are listed apart (``structural_not_evaluated``). Exit 0, a green run. It is not ``NO_CHANGE``: the
   units it lists were not decided at all.
-* ``NO_CHANGE``: every unit was proved unchanged. Never presumed. Exit 0.
+* ``NO_CHANGE``: every unit of the scope was proved unchanged. Never presumed. Exit 0. The scope is the catalog less the units with a
+  declared state out of scope (``DECLARED_STATES`` and ``OUT_OF_SCOPE_STATES``, F1 of #31): they are not rows and decide nothing, and the record lists
+  every declared unit with its state and reason under ``scope`` (version ``SCOPE_VERSION``). A unit without a declared state keeps every rule above.
 * ``HOLD``: anything undetermined (``indeterminate``): a read that is not proven, an ambiguous or truncated answer, the
   API down, an ambiguous history, a moved ``develop``, a CI that is not green, a budget that ran out, the clock deadline,
   an unexpected error, and every HOLD of a unit whose code is not in the closed list (a cycle open in HOLD or stuck in
@@ -1019,6 +1021,19 @@ def _require_selection(condition, reason):
 # #217/7178322462 and #36/7280570290 record this unit as out of support pending the Owner's D32 decision.
 SUPPORT_DEFERRED = {'go1-25': '#36/7280570290'}
 
+# The scope of an evaluation (F1 of #31, admitted at #31/7683127876). ``DECLARED_STATES`` is the one table of the units with a declared state:
+# unit, state, reason, reference. A unit whose state is in ``OUT_OF_SCOPE_STATES`` is out of the set the evaluation decides: it is not a row, it
+# counts in no verdict, and its structural pair is not "not evaluated". The record still lists every declared unit, with its state, reason and
+# reference, under ``scope``, so nothing leaves the trail. A unit with no declared state keeps every rule it has (HOLD, DEFERRED and STRUCTURAL_ONLY
+# stop a global NO_CHANGE). A next declared state is one more row of the table, never a case in the rule.
+# ``tools/cycle_classifier/classify.py`` carries the same version and the same table (unit, state, reference) and judges NO_CHANGE only against
+# them: a record of another version, or of another table, is INCONCLUSIVE there, never NOTHING_TO_DO. Change the table or the rule, change the version.
+# The owner ratified the withdrawal of go1-25 at #36/7594327722 (P2.1 of OD-R140); the plan is #31/7596051000.
+SCOPE_VERSION = 1
+OUT_OF_SCOPE_STATES = ('WITHDRAWN',)
+DECLARED_STATES = {'go1-25': {'state': 'WITHDRAWN', 'reference': '#36/7594327722',
+                              'reason': 'upstream support ended 2026-08-19 and the exit was ratified by the Owner (P2.1 of OD-R140)'}}
+
 
 def _official_read(reading, url, limit, at, now):
     stamp = adapter._epoch(reading['read_at'])
@@ -1168,6 +1183,19 @@ def _selected_row(row, window, baselines, at, now, declaration, approved, protec
     return {'action': 'CYCLE', 'unit': unit, 'key': key, 'window': window}, pin
 
 
+def _scope_left_out(scope):
+    """The units a recorded decision left out of its rows by a declared state out of scope; ValueError when its ``scope`` is not exactly the
+    one of this code (the same ``SCOPE_VERSION`` and the same ``DECLARED_STATES``, with state, reference and reason). No ``scope`` is a decision
+    of the whole catalog: nothing is left out. The scheduled selection, the pin requests and the HOM proof of a scheduled decision all read it here."""
+    if scope is None:
+        return frozenset()
+    expected = [{'unit': unit, 'state': entry['state'], 'reference': entry['reference'], 'reason': entry['reason']}
+                for unit, entry in sorted(DECLARED_STATES.items())]
+    _require_selection(isinstance(scope, dict) and set(scope) == {'version', 'declared'} and type(scope['version']) is int
+                       and scope['version'] == SCOPE_VERSION and scope['declared'] == expected, 'the scope of the decision is not the one of this evaluator')
+    return frozenset(unit for unit, entry in DECLARED_STATES.items() if entry['state'] in OUT_OF_SCOPE_STATES)
+
+
 def _selection_context(record, sha, run_id, attempt, now):
     from distroless_factory.catalog.units import canonical_units
 
@@ -1213,8 +1241,9 @@ def _selection_context(record, sha, run_id, attempt, now):
     rows = record['units']
     names = [row['unit'] for row in rows]
     known = {unit.runtime for unit in canonical_units()}
-    _require_selection(isinstance(rows, list) and names and len(set(names)) == len(names) and set(names) <= known and
-                       (event != SCHEDULE_EVENT or set(names) == known), 'invalid catalog selection')
+    left_out = _scope_left_out(record.get('scope'))
+    _require_selection(isinstance(rows, list) and names and len(set(names)) == len(names) and set(names) <= known and not set(names) & left_out and
+                       (event != SCHEDULE_EVENT or set(names) | left_out == known), 'invalid catalog selection')
     return window, at
 
 
@@ -1652,7 +1681,7 @@ def new_record(context, sha, now, params):
         'record': RECORD, 'schema_version': SCHEMA, 'repository': REPOSITORY, 'mode': MODE,
         'evaluation': {'run_id': context['run_id'], 'attempt': context['attempt'], 'sha': sha,
                        'evaluated_at': _stamp(now), 'window': {'id': window, 'seconds': params['window_seconds']}},
-        'trigger': trigger_of(context, now), 'admission': None, 'parameters': dict(params), 'structural_table': None, 'origins': None, 'baselines': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
+        'trigger': trigger_of(context, now), 'admission': None, 'parameters': dict(params), 'structural_table': None, 'origins': None, 'baselines': None, 'gates': {}, 'schedule': None, 'budget': {}, 'scope': None, 'units': [],
         'verdict': None, 'writes': {'performed': False, 'dispatches': 0}, 'not_verified': list(NOT_VERIFIED)}
 
 
@@ -1763,6 +1792,7 @@ class Evaluation:
         self._basis = {}            # (sha, unit) -> the basis, or the Stop
         self.catalog = []
         self.gates = {}
+        self.declared = {unit: dict(entry) for unit, entry in DECLARED_STATES.items()}   # the scope of this evaluation, fixed when it starts
 
     # -- reads of the evaluation
     def develop(self):
@@ -2601,6 +2631,7 @@ class Evaluation:
 
     def run(self):
         record = new_record(self.context, self.sha, self.now, self.params)
+        record['scope'] = self._scope()
         if self.admission is not None:
             record['admission'] = self.admitted()
             if record['admission']['state'] != 'ADMITTED':   # nothing of the catalog is read
@@ -2632,7 +2663,7 @@ class Evaluation:
         record['budget']['requests'] = {'made': getattr(self.reader, 'made', None), 'limit': self.params['max_requests']}
         decided = 'stop' not in record['gates'] and not (self.deadline is not None and self.deadline.hit) \
             and not getattr(self.reader, 'exceeded', False)
-        record['verdict'] = self._verdict(record['units'], holds, table, decided, record['baselines'])
+        record['verdict'] = self._verdict(record['units'], holds, table, decided, record['baselines'], left_out=self.left_out())
         return record
 
     def _expired(self, record, holds):
@@ -2649,7 +2680,16 @@ class Evaluation:
                 unit.update(decision='HOLD', code='EVALUATION_DEADLINE', reasons=[], dedup_key=None, data={})
 
     def _names(self):
-        return list(self.requested if self.requested else [name for name, _ in self.catalog])
+        names = self.requested if self.requested else [name for name, _ in self.catalog]
+        return [name for name in names if name not in self.left_out()]
+
+    def left_out(self):
+        return frozenset(unit for unit, entry in self.declared.items() if entry['state'] in OUT_OF_SCOPE_STATES)
+
+    def _scope(self):
+        """What the evaluation declares and why: every unit of the table with its state, reason and reference, whatever the catalog says."""
+        return {'version': SCOPE_VERSION, 'declared': [{'unit': unit, 'state': entry['state'], 'reference': entry['reference'], 'reason': entry['reason']}
+                                                       for unit, entry in sorted(self.declared.items())]}
 
     def _consumed_cycle(self, unit):
         """Prove the existing child before withholding a slot from its natural key."""
@@ -2776,7 +2816,7 @@ class Evaluation:
         record['units'] = units
 
     @staticmethod
-    def _verdict(units, holds, table=None, decided=True, baselines=None):
+    def _verdict(units, holds, table=None, decided=True, baselines=None, left_out=frozenset()):
         """The verdict of the evaluation. Three kinds of outcome are kept apart and written down:
 
         * ``eligible``: the units a cycle is needed for. Under a HOLD verdict they are named but are not actionable
@@ -2812,6 +2852,8 @@ class Evaluation:
         evidence = (baselines or {}).get('units') or {}      # the entries of the evidence file the evaluation read, whatever the unit did with them
         cleared, not_evaluated = [], []
         for unit, code in sorted(table or ()):
+            if unit in left_out:
+                continue      # out of the scope (``scope`` of the record lists it): its pair is neither evaluated nor "not evaluated"
             if unit not in names:
                 not_evaluated.append({'unit': unit, 'code': code})
             elif code == 'BASELINE_EXPIRED' and (unit in evidence or (names[unit].get('baseline') or {}).get('source') == 'EVIDENCE'):

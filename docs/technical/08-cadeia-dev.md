@@ -380,7 +380,7 @@ entrada vale até 80 dias depois da leitura (`max_age_days`; o avaliador pode us
 | Família | Unidade | Release da entrada | Leitura independente (UTC) | Vale até (leitura + 80 dias) | Observação |
 | --- | --- | --- | --- | --- | --- |
 | dotnet | `dotnet10` | `r45119998752-a1` | 2026-11-23 | 2027-02-11 | Release mais nova que a da matriz de 11-20 (`r43075819645-a1`) |
-| go | `go1-25` | `r43077803316-a1` | 2026-11-26 | 2027-02-14 | Mesma release da matriz de 11-20. Linha sem suporte do fornecedor desde 2026-08-19 (fato da #52); a saída espera a D32 |
+| go | `go1-25` | `r43077803316-a1` | 2026-11-26 | 2027-02-14 | Mesma release da matriz de 11-20. Linha sem suporte do fornecedor desde 2026-08-19 (fato da #52). **Retirada declarada** (P2.1 da OD-R140, #36/7594327722; F1 da #31): fora de `policies/promotion/DEV.json`, sem novo ciclo nem promoção; a entrada fica como registro, e nada é excluído antes da F3 (ato do Owner) |
 | go | `go1-26` | `r44981190456-a1` | 2026-11-22 | 2027-02-10 | Release mais nova que a da matriz de 11-20 (`r43020204883-a1`) |
 | java | `java21` | `r43074218085-a1` | 2026-11-26 | 2027-02-14 | Mesma release da matriz de 11-20 |
 | nodejs | `nodejs24` | `r44453233335-a1` | 2026-11-19 | 2027-02-07 | Mesma release da matriz de 11-20, que já citava uma leitura independente dela |
