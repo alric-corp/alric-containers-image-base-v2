@@ -1183,6 +1183,19 @@ def _selected_row(row, window, baselines, at, now, declaration, approved, protec
     return {'action': 'CYCLE', 'unit': unit, 'key': key, 'window': window}, pin
 
 
+def _scope_left_out(scope):
+    """The units a recorded decision left out of its rows by a declared state out of scope; ValueError when its ``scope`` is not exactly the
+    one of this code (the same ``SCOPE_VERSION`` and the same ``DECLARED_STATES``, with state, reference and reason). No ``scope`` is a decision
+    of the whole catalog: nothing is left out. The scheduled selection, the pin requests and the HOM proof of a scheduled decision all read it here."""
+    if scope is None:
+        return frozenset()
+    expected = [{'unit': unit, 'state': entry['state'], 'reference': entry['reference'], 'reason': entry['reason']}
+                for unit, entry in sorted(DECLARED_STATES.items())]
+    _require_selection(isinstance(scope, dict) and set(scope) == {'version', 'declared'} and type(scope['version']) is int
+                       and scope['version'] == SCOPE_VERSION and scope['declared'] == expected, 'the scope of the decision is not the one of this evaluator')
+    return frozenset(unit for unit, entry in DECLARED_STATES.items() if entry['state'] in OUT_OF_SCOPE_STATES)
+
+
 def _selection_context(record, sha, run_id, attempt, now):
     from distroless_factory.catalog.units import canonical_units
 
@@ -1228,8 +1241,9 @@ def _selection_context(record, sha, run_id, attempt, now):
     rows = record['units']
     names = [row['unit'] for row in rows]
     known = {unit.runtime for unit in canonical_units()}
-    _require_selection(isinstance(rows, list) and names and len(set(names)) == len(names) and set(names) <= known and
-                       (event != SCHEDULE_EVENT or set(names) == known), 'invalid catalog selection')
+    left_out = _scope_left_out(record.get('scope'))
+    _require_selection(isinstance(rows, list) and names and len(set(names)) == len(names) and set(names) <= known and not set(names) & left_out and
+                       (event != SCHEDULE_EVENT or set(names) | left_out == known), 'invalid catalog selection')
     return window, at
 
 

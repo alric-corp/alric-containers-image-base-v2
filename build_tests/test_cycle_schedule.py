@@ -6562,6 +6562,118 @@ class WithdrawnScopeTests(unittest.TestCase):
         self.assertEqual([item['unit'] for item in record['units']], self.kept())
         self.assertEqual([(item['unit'], item['state']) for item in record['scope']['declared']], [('go1-25', 'WITHDRAWN'), ('nodejs22', 'OBSERVED')])
 
+    # -- the three consumers of a scheduled decision, with the table as delivered (never emptied): the selection, the pin requests and the
+    #    ScheduledDispatch the dispatch job and the HOM proof of a scheduled decision read it through
+    IDENTITY = {'sha': HEAD, 'run_id': int(RUN), 'attempt': 1}
+
+    def scheduled_record(self):
+        at = ScheduleTriggerTests.at(10, 19)
+        return ScheduleTriggerTests().run_schedule(Sim(), at), at
+
+    @staticmethod
+    def dispatch_of(record, now):
+        """The real ``ScheduledDispatch`` of cycle_runner, with the two reads of the immutable artifact answered by this record."""
+        class Service(runner.ScheduledDispatch):
+            def producer(self, event=None):
+                return {'event': 'schedule'}
+
+            def document(self, name, member, artifact_id=None, digest=None):
+                return record
+        return Service(HEAD, int(RUN), 1, 7001, 'ad' * 32, None, None, lambda: now)
+
+    def consumers(self, record, now):
+        """The three consumers, each as a function of the record: what it returns, or the exception that refuses the decision."""
+        def selection():
+            return schedule.scheduled_selection(record, now=now, **self.IDENTITY)
+
+        def pins():
+            return schedule.scheduled_pin_requests(record, now=now, **self.IDENTITY)
+
+        def service():
+            return self.dispatch_of(record, now).selection('schedule')
+        return {'selection': selection, 'pin requests': pins, 'dispatch and HOM proof': service}
+
+    def test_the_three_consumers_accept_the_scheduled_decision_of_the_catalog_less_the_declared_unit(self):
+        record, at = self.scheduled_record()
+        self.assertEqual([item['unit'] for item in record['units']], self.kept())
+        self.assertEqual(schedule._selection_context(record, now=at + 10, **self.IDENTITY), ('2026-11-24T00:00:00Z', at))
+        consumers = self.consumers(record, at + 10)
+        self.assertIsNone(consumers['selection']())
+        self.assertEqual(consumers['pin requests'](), [])
+        self.assertEqual(consumers['dispatch and HOM proof'](), (None, []))
+
+    def test_a_decision_with_no_scope_must_still_be_the_whole_catalog(self):
+        record, at = self.scheduled_record()
+        bare = {key: value for key, value in record.items() if key != 'scope'}
+        for name, consumer in self.consumers(bare, at + 10).items():
+            with self.subTest(name), self.assertRaisesRegex((ValueError, runner.Hold), 'catalog selection|NOT_ACTIONABLE'):
+                consumer()
+        # a decision of the whole catalog recorded before the scope existed is still read as it was
+        whole = copy.deepcopy(bare)
+        extra = copy.deepcopy(record['units'][0])
+        extra['unit'] = 'go1-25'
+        whole['units'] = sorted(whole['units'] + [extra], key=lambda item: item['unit'])
+        whole['budget']['units']['requested'] = len(whole['units'])
+        self.assertEqual(schedule._selection_context(whole, now=at + 10, **self.IDENTITY), ('2026-11-24T00:00:00Z', at))
+
+    def test_a_decision_that_does_not_say_exactly_what_the_code_says_is_refused_by_the_three_consumers(self):
+        record, at = self.scheduled_record()
+        row = lambda **changes: dict(record['scope']['declared'][0], **changes)
+        scope = lambda **changes: dict(record['scope'], **changes)
+        cases = {
+            'version 2': dict(record, scope=scope(version=schedule.SCOPE_VERSION + 1)),
+            'version as a boolean': dict(record, scope=scope(version=True)),
+            'version as text': dict(record, scope=scope(version='1')),
+            'another reference': dict(record, scope=scope(declared=[row(reference='#36/1')])),
+            'another state': dict(record, scope=scope(declared=[row(state='OBSERVED')])),
+            'another reason': dict(record, scope=scope(declared=[row(reason='another')])),
+            'another unit': dict(record, scope=scope(declared=[row(unit='nodejs22')])),
+            'one row more': dict(record, scope=scope(declared=record['scope']['declared'] + [row(unit='nodejs22')])),
+            'no declared unit': dict(record, scope=scope(declared=[])),
+            'an extra key': dict(record, scope=dict(record['scope'], note='x')),
+            'not a mapping': dict(record, scope=['go1-25']),
+        }
+        overlapping = copy.deepcopy(record)
+        overlapping['units'] = sorted(overlapping['units'] + [dict(overlapping['units'][0], unit='go1-25')], key=lambda item: item['unit'])
+        overlapping['budget']['units']['requested'] = len(overlapping['units'])
+        cases['the declared unit is also a row'] = overlapping
+        missing = copy.deepcopy(record)
+        missing['units'] = missing['units'][1:]
+        missing['budget']['units']['requested'] = len(missing['units'])
+        cases['a unit with no declared state is missing'] = missing
+        foreign = copy.deepcopy(record)
+        foreign['units'] = foreign['units'] + [dict(foreign['units'][0], unit='alpha')]
+        foreign['budget']['units']['requested'] = len(foreign['units'])
+        cases['a unit outside the catalog'] = foreign
+        for label, changed in cases.items():
+            for name, consumer in self.consumers(changed, at + 10).items():
+                with self.subTest(label, consumer=name), self.assertRaisesRegex((ValueError, runner.Hold), 'scope of the decision|catalog selection|NOT_ACTIONABLE'):
+                    consumer()
+
+    def test_the_units_left_out_are_read_from_the_table_by_state_and_a_scope_of_another_table_is_refused(self):
+        record, _ = self.scheduled_record()
+        self.assertEqual(schedule._scope_left_out(None), frozenset())
+        self.assertEqual(schedule._scope_left_out(record['scope']), frozenset(DECLARED))
+        schedule.DECLARED_STATES['nodejs22'] = {'state': 'OBSERVED', 'reference': '#36/1', 'reason': 'a declared state that is not out of scope'}
+        scope = evaluation(Sim(), ())._scope()
+        self.assertEqual(schedule._scope_left_out(scope), frozenset(DECLARED))      # declared, but only the states out of scope leave the rows
+        self.assertEqual(sorted(item['unit'] for item in scope['declared']), ['go1-25', 'nodejs22'])
+        with self.assertRaisesRegex(ValueError, 'scope of the decision'):
+            schedule._scope_left_out(record['scope'])                                  # the table of the code has one row more now
+
+    def test_with_the_table_as_delivered_a_deferred_or_structural_unit_of_another_unit_still_stops_no_change(self):
+        rows = self.no_change(self.kept())
+        table = {('go1-25', 'BASELINE_EXPIRED'), ('nodejs22', 'NO_BASELINE')}
+        deferred = [dict(row, decision='DEFERRED', code='BUDGET_ACTIVE_UNITS', data={}) if row['unit'] == 'java21' else row for row in rows]
+        held = [dict(row, decision='HOLD', code='NO_BASELINE') if row['unit'] == 'nodejs22' else row for row in rows]
+        for label, units, pairs, decision in (('deferred', deferred, table, 'DEFERRED'), ('structural only', held, table, 'STRUCTURAL_ONLY'),
+                                              ('hold', held, set(), 'HOLD'), ('nothing', rows, table, 'NO_CHANGE')):
+            with self.subTest(label):
+                verdict = schedule.Evaluation._verdict(units, [], frozenset(pairs), left_out=frozenset(DECLARED))
+                self.assertEqual(verdict['decision'], decision)
+                document = self.document(units, pairs, DECLARED, self.scope())
+                self.assertEqual(classifier.classify(document)['class'] == classifier.NOTHING_TO_DO, decision == 'NO_CHANGE')
+
     def test_a_declared_unit_asked_for_by_name_is_still_left_out_and_listed(self):
         record = evaluate(Sim(), ('go1-25', 'python3-13'))
         self.assertEqual([item['unit'] for item in record['units']], ['python3-13'])
