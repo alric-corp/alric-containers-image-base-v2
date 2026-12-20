@@ -27,7 +27,8 @@ leg      one unit on one architecture, on a native runner, in stages. The first 
            RECIPE    melange did not build the recipe (or the reviewed CA package);
            CONTRACT  the route does not keep its contract: the pins, the provenance of the vendor files, a source
                      hash, a source the vendor no longer serves, an image that does not resolve with the route
-                     package in place of the Wolfi one, the parity of config, executables and toolchain settings
+                     package in place of the Wolfi one, a second supplier of what the Wolfi package supplied or an image
+                     that does not compose again from the Wolfi index and the locked bodies alone (``absence``), the parity of config, executables and toolchain settings
                      with the current image, the TLS trust (a handshake, or cacerts), the public API (a lack or a
                      change not declared in API_DIFF, or a declaration not observed), a declaration that cannot be
                      read, or the consumer smoke.
@@ -47,9 +48,11 @@ option to skip a stage.
 Standard library only.
 """
 import argparse
+import base64
 from datetime import datetime, timedelta
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -62,6 +65,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 SCHEMA = 'route-ci-leg-v2'
 SUMMARY_SCHEMA = 'route-ci-summary-v2'
@@ -71,9 +75,9 @@ RECIPE_NAME = re.compile(r'^image-base-(go|java|nodejs|python)-([0-9]+(?:-[0-9]+
 ARCHES = {'x86_64': {'runner': 'ubuntu-24.04', 'platform': 'linux/amd64'},
           'aarch64': {'runner': 'ubuntu-24.04-arm', 'platform': 'linux/arm64'}}
 INFRA, RECIPE, CONTRACT = 'INFRA', 'RECIPE', 'CONTRACT'
-STAGES = ('route', 'pins', 'sources', 'provenance', 'packages', 'images', 'parity', 'trust', 'api', 'smoke')
+STAGES = ('route', 'pins', 'sources', 'provenance', 'packages', 'images', 'absence', 'parity', 'trust', 'api', 'smoke')
 # What each part of the readiness says (cut 2 of D36): the stages behind it must all pass.
-GROUPS = (('build', ('packages', 'images')), ('provenance', ('pins', 'sources', 'provenance')),
+GROUPS = (('build', ('packages', 'images', 'absence')), ('provenance', ('pins', 'sources', 'provenance')),
           ('compatibility', ('parity', 'trust', 'api', 'smoke')))
 VALIDATED, NOT_VALIDATED, FAILED = 'VALIDATED', 'DELIVERED_NOT_VALIDATED', 'FAILED'
 # A change to one of these touches every route: the job, its script and the CA package every image holds. The apko
@@ -81,7 +85,12 @@ VALIDATED, NOT_VALIDATED, FAILED = 'VALIDATED', 'DELIVERED_NOT_VALIDATED', 'FAIL
 SHARED = ('.github/workflows/ci.yml', 'pipeline/scripts/route_ci_build.py',
           'pipeline/melange/image-base-ca-certificates.yaml', 'pipeline/melange/certificates/',
           'pipeline/melange/keys/', 'pipeline/route-origins.json', 'pipeline/scripts/route_select.py')
-WOLFI_INDEX = 'https://packages.wolfi.dev/os/{arch}/APKINDEX.tar.gz'
+WOLFI_REPOSITORY = 'https://packages.wolfi.dev/os'
+WOLFI_INDEX = WOLFI_REPOSITORY + '/{arch}/APKINDEX.tar.gz'
+WOLFI_KEY = 'pipeline/melange/keys/wolfi-signing.rsa.pub'
+WOLFI_KEY_PIN = 'pipeline/melange/keys/wolfi-signing-key.json'
+APK_DB = ('usr/lib/apk/db/installed', 'lib/apk/db/installed')
+REPOSITORIES = 'etc/apk/repositories'  # the one file the image composed from the local repository may differ in
 SIGSTORE_TUF = 'https://tuf-repo-cdn.sigstore.dev/timestamp.json'
 # A failed melange or apko whose log carries one of these failed on the network, not on the recipe or the route.
 NETWORK_SIGNS = ('i/o timeout', 'connection reset by peer', 'tls handshake timeout', 'no such host',
@@ -529,6 +538,115 @@ def plan(root, event, changed):
     return {'include': include}
 
 
+# --- what the absence stage reads (N24-R1, #217/7869180705) -----------------------------------------------------
+
+def provided_name(token):
+    """The name of a ``p:`` token of the APK database: ``cmd:node=24.1-r0`` is ``cmd:node``."""
+    return re.match(r'[^=<>~\s]+', token).group(0)
+
+
+def read_apk_db(tar):
+    """The installed APK database of a single-image archive written by apko (the last layer that has it wins), as one
+    ``{name, version, provides}`` per package; ``provides`` holds its ``p:`` names, ``cmd:`` and virtual ones included.
+    No database is CONTRACT: the image cannot be proved from it."""
+    raw = None
+    with tarfile.open(tar) as archive:
+        manifest = json.load(archive.extractfile('manifest.json'))
+        for layer in manifest[0]['Layers']:
+            with tarfile.open(fileobj=archive.extractfile(layer), mode='r|*') as inner:
+                for member in inner:
+                    if member.isfile() and member.name.removeprefix('./') in APK_DB:
+                        raw = inner.extractfile(member).read()
+    if raw is None:
+        raise Failure(CONTRACT, f'{Path(tar).name}: no installed APK database')
+    found = []
+    for block in raw.decode('utf-8', errors='replace').split('\n\n'):
+        fields = {}
+        for line in block.splitlines():
+            if len(line) > 1 and line[1] == ':':
+                fields.setdefault(line[0], []).append(line[2:])
+        if fields.get('P') and fields.get('V'):
+            found.append({'name': fields['P'][0], 'version': fields['V'][0],
+                          'provides': {provided_name(token) for line in fields.get('p', []) for token in line.split()}})
+    return found
+
+
+def image_tree(tar):
+    """Every path of a single-image archive (the last layer that has it wins) with its type, its mode and, for a
+    regular file, its SHA-256, and for a link its target. Times and owners are not read."""
+    tree = {}
+    with tarfile.open(tar) as archive:
+        manifest = json.load(archive.extractfile('manifest.json'))
+        for layer in manifest[0]['Layers']:
+            with tarfile.open(fileobj=archive.extractfile(layer), mode='r|*') as inner:
+                for member in inner:
+                    name = member.name.removeprefix('./').strip('/')
+                    if not name:
+                        continue
+                    if member.isfile():
+                        content = hashlib.sha256(inner.extractfile(member).read()).hexdigest()
+                    else:
+                        content = member.linkname if member.issym() or member.islnk() else ''
+                    tree[name] = (member.type.decode('latin-1'), member.mode & 0o7777, content)
+    return tree
+
+
+def lock_set(packages):
+    """The packages of an apko lock as sorted ``(name, version, architecture, control checksum, data checksum)``; the
+    ``url`` is the one field not read, because it names the repository the lock came from."""
+    found = []
+    for package in packages:
+        control, data = package.get('control') or {}, package.get('data') or {}
+        row = (package.get('name'), package.get('version'), package.get('architecture'), control.get('checksum'),
+               data.get('checksum'))
+        if not all(isinstance(field, str) and field for field in row):
+            raise Failure(CONTRACT, f'a package of the apko lock without name, version, architecture or checksums: {package.get("name")}')
+        found.append(row)
+    return sorted(found)
+
+
+def check_apk(raw, package):
+    """The control and data segments of an APK, by the ranges and checksums the apko lock gives, are the ones locked."""
+    for key, algorithm in (('control', 'sha1'), ('data', 'sha256')):
+        spec = package.get(key) or {}
+        span = re.fullmatch(r'bytes=([0-9]+)-([0-9]+)', str(spec.get('range')))
+        want = spec.get('checksum')
+        if not span or not isinstance(want, str) or not want.startswith(algorithm + '-'):
+            raise Failure(CONTRACT, f'{package["name"]}: the lock has no {key} range and {algorithm} checksum')
+        got = algorithm + '-' + base64.b64encode(hashlib.new(algorithm, raw[int(span[1]):int(span[2]) + 1]).digest()).decode()
+        if got != want:
+            raise Failure(CONTRACT, f'{package["name"]}: the {key} segment of the body is not the one the lock names')
+
+
+def split_index(raw):
+    """``(signature name, signature, signed bytes, text)`` of an ``APKINDEX.tar.gz``: a gzip member with the signature
+    and a second one, the signed bytes, with the index. Anything else is CONTRACT."""
+    try:
+        first = zlib.decompressobj(31)
+        head = first.decompress(raw)
+        signed = first.unused_data
+        with tarfile.open(fileobj=io.BytesIO(head)) as archive:
+            signatures = [member for member in archive.getmembers() if member.name.startswith('.SIGN.')]
+            if len(signatures) != 1:
+                raise Failure(CONTRACT, 'the index does not carry one signature')
+            name, signature = signatures[0].name, archive.extractfile(signatures[0]).read()
+        with tarfile.open(fileobj=io.BytesIO(zlib.decompress(signed, 31))) as archive:
+            text = archive.extractfile('APKINDEX').read().decode('utf-8', errors='replace')
+    except (zlib.error, tarfile.TarError, KeyError, OSError) as exc:
+        raise Failure(CONTRACT, f'the index cannot be read: {type(exc).__name__}') from exc
+    return name, signature, signed, text
+
+
+def index_versions(text):
+    """``{name: {version, ...}}`` of the packages an APKINDEX lists."""
+    found = {}
+    for block in text.split('\n\n'):
+        fields = dict(line.split(':', 1) for line in block.splitlines() if len(line) > 1 and line[1] == ':')
+        if 'P' in fields and 'V' in fields:
+            found.setdefault(fields['P'], set()).add(fields['V'])
+    return found
+
+
 # --- one leg ------------------------------------------------------------------------------------------------
 
 class Leg:
@@ -598,8 +716,9 @@ class Leg:
 
     def download(self, url, expected, target):
         """Downloads to ``target`` and checks the hash. A network failure or a 5xx is INFRA after the retries; a
-        4xx (the vendor no longer serves the file the recipe pins) and a wrong hash are CONTRACT."""
-        if target.is_file() and sha256_file(target) == expected:
+        4xx (the vendor no longer serves the file the recipe pins) and a wrong hash are CONTRACT. Without ``expected``
+        the file is always fetched again and the caller checks it (the index and the APKs of Wolfi)."""
+        if expected is not None and target.is_file() and sha256_file(target) == expected:
             return target.stat().st_size
         target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(target.name + '.part')
@@ -633,7 +752,7 @@ class Leg:
                 partial.unlink(missing_ok=True)
                 last = f'{type(exc).__name__}: {str(getattr(exc, "reason", exc))[:160]}'
                 continue
-            if digest.hexdigest() != expected:
+            if expected is not None and digest.hexdigest() != expected:
                 partial.unlink(missing_ok=True)
                 raise Failure(CONTRACT, f'{url}: sha256 {digest.hexdigest()}, the recipe pins {expected}')
             partial.replace(target)
@@ -818,14 +937,14 @@ class Leg:
             text = re.sub(r'^environment:[ \t]*\n(?=\S|\Z)', '', ''.join(kept), flags=re.MULTILINE)  # left empty
         return text, replaced
 
-    def image(self, member, variant, config):
+    def image(self, member, variant, config, cwd=None):
         tag = f'localhost/route-ci/{member}:{variant}'
         base = self.work / 'images' / f'{member}.{variant}'
         (base / 'sbom').mkdir(parents=True, exist_ok=True)
         lock, out = base / 'apko.lock.json', base / 'image.tar'
         common = ['--arch', self.arch, '--repository-append', 'melange/packages',
                   '--keyring-append', 'melange/melange.rsa.pub']
-        pipeline = self.root / 'pipeline'
+        pipeline = cwd or self.root / 'pipeline'
         self.run(f'apko-lock-{member}-{variant}', [self.apko, 'lock'] + common + ['--output', lock, config],
                  CONTRACT, 900, cwd=pipeline, network_signs=True)
         self.run(f'apko-build-{member}-{variant}', [self.apko, 'build'] + common + [
@@ -833,7 +952,7 @@ class Leg:
             network_signs=True)
         packages = {entry['name']: entry['version'] for entry in
                     strict_json(lock.read_text(encoding='utf-8'), 'apko lock')['contents']['packages']}
-        return {'tar': out, 'lock_sha256': sha256_file(lock), 'packages': packages, 'tag': tag}
+        return {'tar': out, 'lock': lock, 'lock_sha256': sha256_file(lock), 'packages': packages, 'tag': tag}
 
     def stage_images(self):
         self.probe(WOLFI_INDEX.format(arch=self.arch))
@@ -878,6 +997,153 @@ class Leg:
                           if not self.in_use else f'no image of {self.unit} holds a route package to put back')
         return (f'{swapped} member(s) as they are, against the Wolfi packages the route replaced' if self.in_use
                 else f'{swapped} member(s) with the route package in place of the Wolfi one')
+
+    def stage_absence(self):
+        """N24-R1 (#217/7869180705): the route is the one supplier of what the Wolfi package supplied (rule 1), and each
+        route image is composed again from the authentic Wolfi index and the bodies of its own lock alone, with no
+        public package of the family in reach (rule 2). Only the members that replaced a package have both."""
+        self.tools('openssl')
+        members = {member: entry for member, entry in self.images.items() if entry['replaced']}
+        self.facts['suppliers'], self.facts['absence'] = {}, {}
+        problems = [problem for member, entry in members.items() for problem in self.suppliers(member, entry)]
+        if problems:
+            raise Failure(CONTRACT, '; '.join(problems))
+        index = self.work / 'absence' / 'APKINDEX.tar.gz'
+        self.download(WOLFI_INDEX.format(arch=self.arch), None, index)
+        raw = index.read_bytes()
+        versions = index_versions(self.verified_index(raw))
+        for member, entry in members.items():
+            self.absent(member, entry, raw, versions)
+        return (f'{len(members)} member(s): the route package is the only supplier of what the Wolfi package supplied, and '
+                f'the image composes again, with the same packages and files, from the index and the locked bodies alone')
+
+    def suppliers(self, member, entry):
+        """Rule 1: every name the replaced Wolfi packages supplied in the reference image (their own, ``cmd:`` and virtual
+        ones) has no supplier in the route image but the route packages, a transitive one included."""
+        reference = {package['name']: package for package in read_apk_db(entry['current']['tar'])}
+        installed = read_apk_db(entry['route']['tar'])
+        route_packages = set(self.route['swaps'].values())
+        problems, found = [], self.facts['suppliers'].setdefault(member, {})
+        for wolfi in entry['replaced']:
+            if wolfi not in reference:
+                problems.append(f'{member}: the reference image has no {wolfi} to read what it supplied')
+                continue
+            names = {wolfi} | reference[wolfi]['provides']
+            found[wolfi] = sorted(names)
+            for package in installed:
+                shared = sorted(names & ({package['name']} | package['provides']))
+                if shared and package['name'] not in route_packages:
+                    problems.append(f'{member}: {package["name"]} also supplies {shared[:5]}, which {wolfi} supplied')
+        return problems
+
+    def verified_index(self, raw):
+        """The text of the APKINDEX, once its signature verifies with the Wolfi key pinned in the repository."""
+        key = self.root / WOLFI_KEY
+        pinned = strict_json((self.root / WOLFI_KEY_PIN).read_text(encoding='utf-8'), WOLFI_KEY_PIN).get('expected_sha256')
+        if not key.is_file() or sha256_file(key) != pinned:
+            raise Failure(CONTRACT, f'{WOLFI_KEY} is not the key {WOLFI_KEY_PIN} pins')
+        name, signature, signed, text = split_index(raw)
+        algorithm = {'.SIGN.RSA.wolfi-signing.rsa.pub': 'sha1', '.SIGN.RSA256.wolfi-signing.rsa.pub': 'sha256'}.get(name)
+        if algorithm is None:
+            raise Failure(CONTRACT, f'the index is signed by {name}, not by the pinned Wolfi key')
+        folder = self.work / 'absence'
+        (folder / 'index.sig').write_bytes(signature)
+        (folder / 'index.signed').write_bytes(signed)
+        self.run('absence-index-verify', ['openssl', 'dgst', '-' + algorithm, '-verify', key, '-signature',
+                                          folder / 'index.sig', folder / 'index.signed'], CONTRACT, 120)
+        return text
+
+    def absent(self, member, entry, raw, versions):
+        """Rule 2 for one member: the mirror holds the authentic index and the bodies of the first lock, nothing else; the
+        second composition, with that mirror as its only Wolfi repository, has the packages of the first lock and the
+        files of its image, but for ``etc/apk/repositories``."""
+        digest = hashlib.sha256(raw).hexdigest()
+        route = entry['route']
+        locked = strict_json(route['lock'].read_text(encoding='utf-8'), 'apko lock')['contents']['packages']
+        first = lock_set(locked)
+        public = sorted({row[0] for row in first} & set(entry['replaced']))
+        if public:
+            raise Failure(CONTRACT, f'{member}: the lock of the route image holds {public}')
+        base = self.work / 'absence' / member
+        repository = (base / 'repo').resolve()
+        mirror = repository / self.arch
+        mirror.mkdir(parents=True, exist_ok=True)
+        wolfi = {}
+        for package in locked:
+            url = str(package.get('url'))
+            if url.startswith(f'{WOLFI_REPOSITORY}/{self.arch}/'):
+                name = url.rsplit('/', 1)[1]
+                if name != f'{package["name"]}-{package["version"]}.apk':
+                    raise Failure(CONTRACT, f'{member}: {url} is not the body of {package["name"]} {package["version"]}')
+                wolfi[name] = package
+            elif '://' in url:
+                raise Failure(CONTRACT, f'{member}: {package["name"]} comes from {url}, neither Wolfi nor melange')
+        for name, package in sorted(wolfi.items()):
+            body = mirror / name
+            self.download(package['url'], None, body)
+            check_apk(body.read_bytes(), package)
+        (mirror / 'APKINDEX.tar.gz').write_bytes(raw)
+        allowed = {*wolfi, 'APKINDEX.tar.gz'}
+
+        def mirror_holds():
+            found = {path.name for path in mirror.iterdir()}
+            if found != allowed or any(not (mirror / name).is_file() for name in allowed):
+                raise Failure(CONTRACT, f'{member}: the mirror holds {sorted(found - allowed)[:5]} beyond the locked bodies'
+                                        f'{" and lacks " + str(sorted(allowed - found)[:5]) if allowed - found else ""}')
+            if sha256_file(mirror / 'APKINDEX.tar.gz') != digest:
+                raise Failure(CONTRACT, f'{member}: the index of the mirror is not the authentic one')
+
+        mirror_holds()
+
+        def moved():
+            return [package['name'] for package in wolfi.values() if versions.get(package['name']) != {package['version']}]
+        framework = self.root / 'pipeline/frameworks' / f'{member}.yaml'
+        config = framework if self.in_use else self.work / 'configs' / f'{member}.yaml'
+        cwd = self.local_cwd(base, repository, config)
+        try:
+            second = self.image(member, 'absence', config, cwd=cwd)
+        except Failure as exc:
+            if exc.kind == CONTRACT and moved():
+                raise Failure(INFRA, f'{member}: the Wolfi index moved on since the first lock ({moved()[:5]}): {exc.reason}') from exc
+            raise
+        mirror_holds()
+        again = lock_set(strict_json(second['lock'].read_text(encoding='utf-8'), 'apko lock')['contents']['packages'])
+        if again != first:
+            beyond = sorted(set(again) ^ set(first))
+            reason = f'{member}: the second lock differs from the first in {[row[:2] for row in beyond[:5]]}'
+            raise Failure(INFRA if moved() else CONTRACT, reason)
+        before, after = image_tree(route['tar']), image_tree(second['tar'])
+        differing = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+        if differing != [REPOSITORIES]:
+            raise Failure(CONTRACT, f'{member}: the image composed from the mirror differs in {differing[:20]}' if differing else
+                          f'{member}: the image composed from the mirror has the same {REPOSITORIES}: it did not use the mirror')
+        repositories = read_image_file(second['tar'], REPOSITORIES, 64 * 1024) or b''
+        if b'wolfi.dev' in repositories or str(repository) not in repositories.decode('utf-8', errors='replace'):
+            raise Failure(CONTRACT, f'{member}: the {REPOSITORIES} of the image composed from the mirror does not name the mirror alone')
+        self.facts['absence'][member] = {'index_sha256': digest, 'bodies': len(wolfi), 'packages': len(first),
+                                         'files': len(before), 'difference': differing}
+
+    def local_cwd(self, base, repository, config):
+        """The folder apko runs in for the second composition: the includes of ``pipeline/distroless`` with the Wolfi
+        repository replaced by the mirror, and the melange folder of the job. Nothing else names a public repository."""
+        cwd = base / 'cwd'
+        (cwd / 'distroless').mkdir(parents=True, exist_ok=True)
+        replaced = 0
+        for source in sorted((self.root / 'pipeline/distroless').iterdir()):
+            if source.is_file():
+                text, count = re.subn(r'^([ \t]*-[ \t]+)' + re.escape(WOLFI_REPOSITORY) + r'/?[ \t]*$',
+                                      lambda found: found.group(1) + str(repository), source.read_text(encoding='utf-8'),
+                                      flags=re.MULTILINE)
+                if 'wolfi.dev' in text:
+                    raise Failure(CONTRACT, f'{source.name} names a Wolfi host the job cannot replace by the mirror')
+                (cwd / 'distroless' / source.name).write_text(text, encoding='utf-8')
+                replaced += count
+        if not replaced or 'wolfi.dev' in config.read_text(encoding='utf-8'):
+            raise Failure(CONTRACT, 'the includes of the image do not name the Wolfi repository once, or the image names it itself')
+        link = cwd / 'melange'
+        if not link.is_symlink():
+            link.symlink_to(self.melange)
+        return cwd
 
     def stage_parity(self):
         release = f'{self.recipe["version"]}-r{self.recipe["epoch"]}'
